@@ -16,7 +16,7 @@ use crate::theme::{
 };
 use crate::tray::{TrayAction, TrayHandle, TrayState};
 
-pub const DASHBOARD_SIZE: [f32; 2] = [408.0, 276.0];
+pub const DASHBOARD_SIZE: [f32; 2] = [408.0, 224.0];
 pub const MINI_SIZE: [f32; 2] = [200.0, 200.0];
 pub const SETTINGS_SIZE: [f32; 2] = [640.0, 740.0];
 
@@ -109,25 +109,32 @@ impl ResonanceApp {
         if self.mini_mode == next_mini {
             return;
         }
-        self.mini_mode = next_mini;
-        self.apply_main_viewport(ctx);
+        // Persist the new mode synchronously and relaunch into a fresh window so
+        // Wayland compositors (like niri) open the mini-player at an exact 200x200
+        // square and the dashboard at its exact compact 408x224 size.
         let mut cfg = self.snap.config.clone();
         cfg.mini_mode = next_mini;
-        self.push_config(cfg);
+        let _ = config::write_config(&cfg);
+        self.allow_close = true;
+        self.shutdown_engine_blocking();
+        if let Err(err) = background::spawn_gui_process() {
+            log::error!("Failed to reopen Resonance in new window mode: {err}");
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn apply_main_viewport(&mut self, ctx: &egui::Context) {
         let (size, min_size, decorations, level) = if self.mini_mode {
             (
                 egui::vec2(MINI_SIZE[0], MINI_SIZE[1]),
-                egui::vec2(96.0, 96.0),
+                egui::vec2(100.0, 100.0),
                 false,
                 egui::WindowLevel::AlwaysOnTop,
             )
         } else {
             (
                 egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
-                egui::vec2(320.0, 220.0),
+                egui::vec2(320.0, 210.0),
                 true,
                 egui::WindowLevel::Normal,
             )
@@ -333,7 +340,7 @@ impl ResonanceApp {
 
         // Hero Now Playing card.
         theme::card_frame().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-            ui.set_min_height(136.0);
+            ui.set_min_height(124.0);
             if let Some(track) = self.snap.current_track.clone() {
                 self.render_now_playing_hero(ui, &track);
             } else {
@@ -1396,7 +1403,7 @@ impl eframe::App for ResonanceApp {
         } else {
             egui::Frame::new()
                 .fill(BG_BASE)
-                .inner_margin(egui::Margin::same(12))
+                .inner_margin(egui::Margin::symmetric(12, 10))
         };
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {

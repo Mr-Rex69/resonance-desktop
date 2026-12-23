@@ -60,6 +60,19 @@ pub fn stop_existing_background() {
     let _ = fs::remove_file(&path);
 }
 
+/// Spawns a fresh GUI instance of this binary (used when toggling between
+/// Dashboard and Mini-player so Wayland compositors apply the exact window size).
+pub fn spawn_gui_process() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.env_remove("APPDIR").env_remove("ARGV0");
+    cmd.spawn()?;
+    Ok(())
+}
+
 /// Spawns this binary in headless `--background` mode (tray + scrobbler, no GPU/window).
 pub fn spawn_background_process() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
