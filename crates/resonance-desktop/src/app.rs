@@ -10,21 +10,14 @@ use tokio::sync::{oneshot, watch};
 
 use crate::icons_ui;
 use crate::theme::{
-    self, ACCENT_AMBER, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD, BG_ELEVATED,
-    BORDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    self, ACCENT_AMBER, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_ELEVATED, BORDER,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::tray::{TrayAction, TrayHandle, TrayState};
 
-pub const DASHBOARD_SIZE: [f32; 2] = [480.0, 336.0];
-pub const MINI_SIZE: [f32; 2] = [396.0, 108.0];
-pub const SETTINGS_SIZE: [f32; 2] = [528.0, 660.0];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum View {
-    Dashboard,
-    Mini,
-    Settings,
-}
+pub const DASHBOARD_SIZE: [f32; 2] = [480.0, 324.0];
+pub const MINI_SIZE: [f32; 2] = [200.0, 200.0];
+pub const SETTINGS_SIZE: [f32; 2] = [620.0, 740.0];
 
 pub struct ResonanceApp {
     engine: EngineHandle,
@@ -35,14 +28,16 @@ pub struct ResonanceApp {
     logs: LogBuffer,
     tray: TrayHandle,
 
-    view: View,
-    last_applied_view: Option<View>,
+    mini_mode: bool,
+    settings_open: bool,
+    last_applied_mini: Option<bool>,
     window_visible: bool,
     allow_close: bool,
 
     // Decoded album art cache
     art_key: Option<(String, String, String)>,
     art_tex: Option<egui::TextureHandle>,
+    art_aspect: f32,
 
     // Login form state
     login_base_url: String,
@@ -73,11 +68,7 @@ impl ResonanceApp {
     ) -> Self {
         theme::apply_dark_theme(&cc.egui_ctx);
         let snap = snap_rx.borrow().clone();
-        let initial_view = if snap.config.mini_mode {
-            View::Mini
-        } else {
-            View::Dashboard
-        };
+        let mini_mode = snap.config.mini_mode;
         let login_base_url = snap.config.effective_base_url().to_string();
         let discord_app_id_input = snap.config.effective_discord_app_id().to_string();
         let base_url_input = snap.config.effective_base_url().to_string();
@@ -90,12 +81,14 @@ impl ResonanceApp {
             snap,
             logs,
             tray,
-            view: initial_view,
-            last_applied_view: None,
+            mini_mode,
+            settings_open: false,
+            last_applied_mini: None,
             window_visible: true,
             allow_close: false,
             art_key: None,
             art_tex: None,
+            art_aspect: 1.0,
             login_base_url,
             login_username: String::new(),
             login_password: String::new(),
@@ -111,16 +104,44 @@ impl ResonanceApp {
         }
     }
 
-    fn set_view(&mut self, ctx: &egui::Context, next: View) {
-        if self.view == next {
+    fn set_mini_mode(&mut self, ctx: &egui::Context, next_mini: bool) {
+        if self.mini_mode == next_mini {
             return;
         }
-        let prev = self.view;
-        let mini_changed = (prev == View::Mini) != (next == View::Mini);
-        self.view = next;
-        self.apply_viewport_for_view(ctx);
+        self.mini_mode = next_mini;
+        self.apply_main_viewport(ctx);
+        let mut cfg = self.snap.config.clone();
+        cfg.mini_mode = next_mini;
+        self.push_config(cfg);
+    }
 
-        if next == View::Settings {
+    fn apply_main_viewport(&mut self, ctx: &egui::Context) {
+        let (size, min_size, decorations, level) = if self.mini_mode {
+            (
+                egui::vec2(MINI_SIZE[0], MINI_SIZE[1]),
+                egui::vec2(96.0, 96.0),
+                false,
+                egui::WindowLevel::AlwaysOnTop,
+            )
+        } else {
+            (
+                egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
+                egui::vec2(380.0, 260.0),
+                true,
+                egui::WindowLevel::Normal,
+            )
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(decorations));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        self.last_applied_mini = Some(self.mini_mode);
+    }
+
+    fn open_settings(&mut self) {
+        if !self.settings_open {
+            self.settings_open = true;
             self.discord_app_id_input = self.snap.config.effective_discord_app_id().to_string();
             self.base_url_input = self.snap.config.effective_base_url().to_string();
             self.advanced_error = None;
@@ -129,43 +150,14 @@ impl ResonanceApp {
             self.logs_copied_feedback = false;
             self.engine.send(EngineCommand::RefreshSources);
             self.engine.send(EngineCommand::SetDiagnosticsActive(true));
-        } else if prev == View::Settings {
-            self.engine.send(EngineCommand::SetDiagnosticsActive(false));
-        }
-
-        if mini_changed {
-            let mut cfg = self.snap.config.clone();
-            cfg.mini_mode = next == View::Mini;
-            self.push_config(cfg);
         }
     }
 
-    fn apply_viewport_for_view(&mut self, ctx: &egui::Context) {
-        let (size, decorations, level, resizable) = match self.view {
-            View::Dashboard => (
-                egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
-                true,
-                egui::WindowLevel::Normal,
-                false,
-            ),
-            View::Mini => (
-                egui::vec2(MINI_SIZE[0], MINI_SIZE[1]),
-                false,
-                egui::WindowLevel::AlwaysOnTop,
-                false,
-            ),
-            View::Settings => (
-                egui::vec2(SETTINGS_SIZE[0], SETTINGS_SIZE[1]),
-                true,
-                egui::WindowLevel::Normal,
-                true,
-            ),
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(decorations));
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(resizable));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        self.last_applied_view = Some(self.view);
+    fn close_settings(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.engine.send(EngineCommand::SetDiagnosticsActive(false));
+        }
     }
 
     fn push_config(&mut self, cfg: Config) {
@@ -180,19 +172,14 @@ impl ResonanceApp {
                     self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    if self.view == View::Mini {
-                        self.set_view(ctx, View::Dashboard);
+                    if self.mini_mode {
+                        self.set_mini_mode(ctx, false);
                     }
                 }
                 TrayAction::ToggleMini => {
                     self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    let next = if self.view == View::Mini {
-                        View::Dashboard
-                    } else {
-                        View::Mini
-                    };
-                    self.set_view(ctx, next);
+                    self.set_mini_mode(ctx, !self.mini_mode);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::ToggleNowPlaying => {
@@ -214,7 +201,7 @@ impl ResonanceApp {
         self.tray.update(TrayState {
             now_playing: self.snap.config.share_now_playing,
             discord: self.snap.config.discord_enabled,
-            mini_mode: self.view == View::Mini,
+            mini_mode: self.mini_mode,
         });
     }
 
@@ -224,10 +211,12 @@ impl ResonanceApp {
         }
         self.art_key = self.snap.artwork_key.clone();
         self.art_tex = None;
+        self.art_aspect = 1.0;
         if let Some(ref bytes) = self.snap.artwork_bytes
-            && let Some(tex) = decode_artwork_texture(ctx, bytes)
+            && let Some((tex, aspect)) = decode_artwork_texture(ctx, bytes)
         {
             self.art_tex = Some(tex);
+            self.art_aspect = aspect;
         }
     }
 
@@ -247,81 +236,91 @@ impl ResonanceApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Slim top bar with custom vector icons (zero missing glyphs).
-        ui.horizontal(|ui| {
-            let dot_color = if self.snap.logged_in {
-                ACCENT_GREEN
-            } else {
-                ACCENT_AMBER
-            };
-            theme::status_dot(
-                ui,
-                dot_color,
-                5.0,
-                if self.snap.logged_in {
-                    "Signed in to Resonance"
+        // Slim top bar (also draggable anywhere on empty space to move the window).
+        let header_resp = ui
+            .horizontal(|ui| {
+                let dot_color = if self.snap.logged_in {
+                    ACCENT_GREEN
                 } else {
-                    "Not signed in"
-                },
-            );
-            ui.label(
-                egui::RichText::new("Resonance")
-                    .size(16.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                egui::RichText::new(format!("v{}", current_version()))
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-            );
+                    ACCENT_AMBER
+                };
+                theme::status_dot(
+                    ui,
+                    dot_color,
+                    5.0,
+                    if self.snap.logged_in {
+                        "Signed in to Resonance"
+                    } else {
+                        "Not signed in"
+                    },
+                );
+                ui.label(
+                    egui::RichText::new("Resonance")
+                        .size(16.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{}", current_version()))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons_ui::icon_button(
-                    ui,
-                    "btn_settings",
-                    30.0,
-                    "Settings",
-                    icons_ui::draw_gear,
-                )
-                .clicked()
-                {
-                    self.set_view(ctx, View::Settings);
-                }
-                if icons_ui::icon_button(
-                    ui,
-                    "btn_mini",
-                    30.0,
-                    "Floating mini-player",
-                    icons_ui::draw_mini_icon,
-                )
-                .clicked()
-                {
-                    self.set_view(ctx, View::Mini);
-                }
-                if matches!(
-                    self.snap.update_state,
-                    UpdateState::Available(_) | UpdateState::Ready { .. }
-                ) && icons_ui::icon_button(
-                    ui,
-                    "btn_update_dot",
-                    30.0,
-                    "Update available — open Settings",
-                    |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
-                )
-                .clicked()
-                {
-                    self.set_view(ctx, View::Settings);
-                }
-                if self.snap.queued_count > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("{} queued", self.snap.queued_count))
-                            .size(12.0)
-                            .color(ACCENT_AMBER),
-                    );
-                }
-            });
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons_ui::icon_button(
+                        ui,
+                        "btn_settings",
+                        30.0,
+                        "Open Settings window",
+                        icons_ui::draw_gear,
+                    )
+                    .clicked()
+                    {
+                        self.open_settings();
+                    }
+                    if icons_ui::icon_button(
+                        ui,
+                        "btn_mini",
+                        30.0,
+                        "Album art mini-player",
+                        icons_ui::draw_mini_icon,
+                    )
+                    .clicked()
+                    {
+                        self.set_mini_mode(ctx, true);
+                    }
+                    if matches!(
+                        self.snap.update_state,
+                        UpdateState::Available(_) | UpdateState::Ready { .. }
+                    ) && icons_ui::icon_button(
+                        ui,
+                        "btn_update_dot",
+                        30.0,
+                        "Update available — open Settings",
+                        |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
+                    )
+                    .clicked()
+                    {
+                        self.open_settings();
+                    }
+                    if self.snap.queued_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{} queued", self.snap.queued_count))
+                                .size(12.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                });
+            })
+            .response;
+        let drag_header = ui.interact(
+            header_resp.rect,
+            egui::Id::new("dashboard_header_drag"),
+            egui::Sense::drag(),
+        );
+        if drag_header.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
 
         ui.add_space(6.0);
 
@@ -366,7 +365,7 @@ impl ResonanceApp {
                         );
                         ui.add_space(10.0);
                         if ui.button("Open Settings").clicked() {
-                            self.set_view(ctx, View::Settings);
+                            self.open_settings();
                         }
                     } else {
                         ui.label(
@@ -426,10 +425,10 @@ impl ResonanceApp {
             }
 
             if theme::pill_button(ui, "Mini", false, ACCENT_GREEN)
-                .on_hover_text("Switch to floating always-on-top mini-player")
+                .on_hover_text("Switch to album art mini-player")
                 .clicked()
             {
-                self.set_view(ctx, View::Mini);
+                self.set_mini_mode(ctx, true);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -538,7 +537,13 @@ impl ResonanceApp {
 
     fn render_now_playing_hero(&self, ui: &mut egui::Ui, track: &TrackSnapshot) {
         ui.horizontal_top(|ui| {
-            draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(86.0, 86.0), 10.0);
+            draw_artwork_cover(
+                ui,
+                self.art_tex.as_ref(),
+                self.art_aspect,
+                egui::vec2(86.0, 86.0),
+                10.0,
+            );
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.add(
@@ -637,132 +642,62 @@ impl ResonanceApp {
         });
     }
 
+    /// Album-art-only mini player filling the entire window edge-to-edge.
+    /// Dragging anywhere moves the window; controls appear only on hover.
     fn render_mini(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let drag_resp = ui.interact(
-            ui.max_rect(),
-            egui::Id::new("mini_drag_bg"),
-            egui::Sense::drag(),
+        let full_rect = ui.max_rect();
+
+        // Draw album art edge-to-edge with object-fit: cover cropping.
+        paint_artwork_in_rect(
+            ui.painter(),
+            full_rect,
+            self.art_tex.as_ref(),
+            self.art_aspect,
+            0.0,
         );
+
+        // Entire album art surface is draggable.
+        let drag_resp = ui.interact(full_rect, egui::Id::new("mini_art_drag"), egui::Sense::drag());
         if drag_resp.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        let panel_rect = ui.max_rect();
-        ui.painter().rect_filled(panel_rect, 12.0, BG_CARD);
-        ui.painter().rect_stroke(
-            panel_rect,
-            12.0,
-            egui::Stroke::new(1.0_f32, BORDER),
-            egui::StrokeKind::Inside,
-        );
-
-        let inner = panel_rect.shrink2(egui::vec2(12.0, 12.0));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.horizontal(|ui| {
-                draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(66.0, 66.0), 8.0);
-                ui.add_space(6.0);
-
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let title = self
-                            .snap
-                            .current_track
-                            .as_ref()
-                            .map(|t| t.title.as_str())
-                            .unwrap_or("Nothing playing");
-                        let max_title_w = (ui.available_width() - 36.0).max(60.0);
-                        ui.allocate_ui(egui::vec2(max_title_w, 22.0), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(title)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icons_ui::icon_button(
-                                ui,
-                                "btn_expand_mini",
-                                28.0,
-                                "Expand to dashboard",
-                                icons_ui::draw_expand_icon,
-                            )
-                            .clicked()
-                            {
-                                self.set_view(ctx, View::Dashboard);
-                            }
-                        });
-                    });
-
-                    let subtitle = self
-                        .snap
-                        .current_track
-                        .as_ref()
-                        .map(|t| t.artist.as_str())
-                        .unwrap_or(if self.snap.logged_in {
-                            "Resonance"
+        // Show subtle expand/close buttons only when hovered over the mini window.
+        let hovered = ui.rect_contains_pointer(full_rect);
+        if hovered {
+            let controls_rect = egui::Rect::from_min_max(
+                egui::pos2(full_rect.right() - 72.0, full_rect.top() + 8.0),
+                egui::pos2(full_rect.right() - 8.0, full_rect.top() + 36.0),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons_ui::overlay_icon_button(
+                        ui,
+                        28.0,
+                        "Close",
+                        icons_ui::draw_close_x,
+                    )
+                    .clicked()
+                    {
+                        if self.snap.config.minimize_to_tray {
+                            self.window_visible = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         } else {
-                            "Sign in from dashboard"
-                        });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(subtitle)
-                                .size(13.0)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .truncate(),
-                    );
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if let Some(ref track) = self.snap.current_track {
-                            let scrobble_col = if track.submitted {
-                                ACCENT_GREEN
-                            } else if track.playing {
-                                ACCENT_AMBER
-                            } else {
-                                TEXT_MUTED
-                            };
-                            theme::status_dot(
-                                ui,
-                                scrobble_col,
-                                3.5,
-                                if track.submitted {
-                                    "Scrobbled"
-                                } else {
-                                    "Scrobble pending"
-                                },
-                            );
+                            self.quit_gracefully(ctx);
                         }
-                        if self.snap.now_playing_active {
-                            theme::status_dot(ui, ACCENT_GREEN, 3.5, "Now Playing live");
-                        }
-                        if self.snap.discord_status == DiscordStatus::Connected {
-                            theme::status_dot(ui, ACCENT_DISCORD, 3.5, "Discord connected");
-                        }
-                    });
+                    }
+                    if icons_ui::overlay_icon_button(
+                        ui,
+                        28.0,
+                        "Expand to dashboard",
+                        icons_ui::draw_expand_icon,
+                    )
+                    .clicked()
+                    {
+                        self.set_mini_mode(ctx, false);
+                    }
                 });
             });
-        });
-
-        if let Some(ref track) = self.snap.current_track
-            && track.duration_ms > 0
-        {
-            let frac = (track.interpolated_position_ms() as f32 / track.duration_ms as f32)
-                .clamp(0.0, 1.0);
-            let bar_rect = egui::Rect::from_min_max(
-                egui::pos2(panel_rect.left() + 12.0, panel_rect.bottom() - 8.0),
-                egui::pos2(panel_rect.right() - 12.0, panel_rect.bottom() - 4.0),
-            );
-            ui.painter().rect_filled(bar_rect, 2.0, BG_ELEVATED);
-            let fill_rect = egui::Rect::from_min_max(
-                bar_rect.min,
-                egui::pos2(bar_rect.left() + bar_rect.width() * frac, bar_rect.bottom()),
-            );
-            ui.painter().rect_filled(fill_rect, 2.0, ACCENT_GREEN);
         }
     }
 
@@ -828,48 +763,59 @@ impl ResonanceApp {
         });
     }
 
-    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            if icons_ui::icon_button(
-                ui,
-                "btn_back",
-                32.0,
-                "Back to dashboard",
-                icons_ui::draw_back_arrow,
-            )
-            .clicked()
-            {
-                self.set_view(ctx, View::Dashboard);
-            }
-            ui.label(
-                egui::RichText::new("Settings")
-                    .size(18.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-        });
-        ui.add_space(8.0);
+    fn show_settings_window(&mut self, root_ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let vp_id = egui::ViewportId::from_hash_of("resonance_settings_window");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Resonance Settings")
+            .with_app_id("resonance-desktop-settings")
+            .with_inner_size(SETTINGS_SIZE)
+            .with_min_inner_size([460.0, 400.0])
+            .with_decorations(true)
+            .with_resizable(true);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.render_settings_updates(ui, ctx);
-                ui.add_space(10.0);
-                self.render_settings_account(ui);
-                ui.add_space(10.0);
-                self.render_settings_sources(ui);
-                ui.add_space(10.0);
-                self.render_settings_domains(ui);
-                ui.add_space(10.0);
-                self.render_settings_queue(ui);
-                ui.add_space(10.0);
-                self.render_settings_integrations(ui);
-                ui.add_space(10.0);
-                self.render_settings_general(ui);
-                ui.add_space(10.0);
-                self.render_settings_diagnostics(ui, ctx);
-                ui.add_space(10.0);
-            });
+        root_ctx.show_viewport_immediate(vp_id, builder, |settings_ctx, _class| {
+            theme::apply_dark_theme(settings_ctx);
+            if settings_ctx.input(|i| i.viewport().close_requested()) {
+                self.close_settings();
+                return;
+            }
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG_BASE).inner_margin(egui::Margin::same(18)))
+                .show(settings_ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new("Settings")
+                            .size(20.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_settings_updates(ui, settings_ctx);
+                            ui.add_space(12.0);
+                            self.render_settings_account(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_sources(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_domains(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_queue(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_integrations(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_general(ui);
+                            ui.add_space(12.0);
+                            self.render_settings_diagnostics(ui, settings_ctx);
+                            ui.add_space(12.0);
+                        });
+                });
+        });
     }
 
     fn render_settings_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -900,7 +846,7 @@ impl ResonanceApp {
                 UpdateState::Idle => {
                     ui.label(
                         egui::RichText::new("Checks GitHub releases automatically.")
-                            .size(12.0)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                     );
                 }
@@ -926,7 +872,7 @@ impl ResonanceApp {
                 UpdateState::Available(info) => {
                     ui.label(
                         egui::RichText::new(format!("Version {} is available.", info.version))
-                            .size(13.0)
+                            .size(13.5)
                             .strong()
                             .color(ACCENT_GREEN),
                     );
@@ -1151,7 +1097,7 @@ impl ResonanceApp {
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("queue_scroll")
-                    .max_height(130.0)
+                    .max_height(140.0)
                     .show(ui, |ui| {
                         for item in &self.snap.queued_items {
                             ui.horizontal(|ui| {
@@ -1361,9 +1307,11 @@ impl ResonanceApp {
             });
             if self.snap.private_memory_bytes > 0 {
                 ui.label(
-                    egui::RichText::new("Note: RSS includes shared OpenGL/Mesa driver libraries mapped by the window.")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
+                    egui::RichText::new(
+                        "Note: RSS includes shared OpenGL/Mesa driver libraries mapped by the window.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
                 );
             }
 
@@ -1376,7 +1324,7 @@ impl ResonanceApp {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("logs_scroll")
-                        .max_height(145.0)
+                        .max_height(165.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             if lines.is_empty() {
@@ -1404,8 +1352,8 @@ impl ResonanceApp {
 
 impl eframe::App for ResonanceApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_applied_view.is_none() {
-            self.apply_viewport_for_view(ctx);
+        if self.last_applied_mini.is_none() {
+            self.apply_main_viewport(ctx);
         }
 
         if self.snap_rx.has_changed().unwrap_or(false) {
@@ -1415,7 +1363,7 @@ impl eframe::App for ResonanceApp {
 
         self.poll_tray(ctx);
 
-        // Handle close button -> hide to tray unless explicit Quit.
+        // Handle main window close -> hide to tray unless explicit Quit.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.snap.config.minimize_to_tray {
                 self.window_visible = false;
@@ -1427,8 +1375,7 @@ impl eframe::App for ResonanceApp {
             }
         }
 
-        let is_mini = self.view == View::Mini;
-        let frame = if is_mini {
+        let frame = if self.mini_mode {
             egui::Frame::new().fill(BG_BASE)
         } else {
             egui::Frame::new()
@@ -1436,17 +1383,20 @@ impl eframe::App for ResonanceApp {
                 .inner_margin(egui::Margin::same(16))
         };
 
-        egui::CentralPanel::default()
-            .frame(frame)
-            .show(ctx, |ui| match self.view {
-                View::Dashboard => self.render_dashboard(ui, ctx),
-                View::Mini => self.render_mini(ui, ctx),
-                View::Settings => self.render_settings(ui, ctx),
-            });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            if self.mini_mode {
+                self.render_mini(ui, ctx);
+            } else {
+                self.render_dashboard(ui, ctx);
+            }
+        });
 
-        // Only repaint on a gentle 1s timer while visible and actively playing;
-        // when hidden in tray or idle, wait silently for real engine/tray events.
+        // Separate, larger OS window for Settings.
+        self.show_settings_window(ctx);
+
+        // Only repaint gently while visible and playing (or when Settings is open for live stats).
         if self.window_visible
+            && !self.mini_mode
             && self
                 .snap
                 .current_track
@@ -1473,43 +1423,65 @@ fn section_heading(ui: &mut egui::Ui, title: &str) {
     );
 }
 
-fn draw_artwork(
+/// Draw album artwork using center-crop ("object-fit: cover") so it never distorts
+/// or leaves ugly blank margins regardless of window aspect ratio.
+fn paint_artwork_in_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tex: Option<&egui::TextureHandle>,
+    img_aspect: f32,
+    rounding: f32,
+) {
+    if let Some(tex) = tex {
+        let rect_aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let (u0, v0, u1, v1) = if rect_aspect > img_aspect {
+            let visible_h = (img_aspect / rect_aspect).clamp(0.0, 1.0);
+            let pad = (1.0 - visible_h) * 0.5;
+            (0.0, pad, 1.0, 1.0 - pad)
+        } else {
+            let visible_w = (rect_aspect / img_aspect).clamp(0.0, 1.0);
+            let pad = (1.0 - visible_w) * 0.5;
+            (pad, 0.0, 1.0 - pad, 1.0)
+        };
+        let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
+        painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
+    } else {
+        painter.rect_filled(rect, rounding, BG_ELEVATED);
+        if rounding > 0.0 {
+            painter.rect_stroke(
+                rect,
+                rounding,
+                egui::Stroke::new(1.0_f32, BORDER),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let c = rect.center();
+        let min_dim = rect.width().min(rect.height());
+        painter.circle_stroke(
+            c,
+            min_dim * 0.28,
+            egui::Stroke::new(
+                (min_dim * 0.032).max(1.8),
+                egui::Color32::from_rgba_unmultiplied(52, 211, 153, 95),
+            ),
+        );
+        painter.circle_filled(
+            c,
+            min_dim * 0.095,
+            egui::Color32::from_rgba_unmultiplied(52, 211, 153, 195),
+        );
+    }
+}
+
+fn draw_artwork_cover(
     ui: &mut egui::Ui,
     tex: Option<&egui::TextureHandle>,
+    img_aspect: f32,
     size: egui::Vec2,
     rounding: f32,
 ) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if let Some(tex) = tex {
-        ui.painter().image(
-            tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-    } else {
-        ui.painter().rect_filled(rect, rounding, BG_ELEVATED);
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            egui::Stroke::new(1.0_f32, BORDER),
-            egui::StrokeKind::Inside,
-        );
-        let c = rect.center();
-        ui.painter().circle_stroke(
-            c,
-            size.x * 0.28,
-            egui::Stroke::new(
-                1.8_f32,
-                egui::Color32::from_rgba_unmultiplied(52, 211, 153, 95),
-            ),
-        );
-        ui.painter().circle_filled(
-            c,
-            size.x * 0.095,
-            egui::Color32::from_rgba_unmultiplied(52, 211, 153, 195),
-        );
-    }
+    paint_artwork_in_rect(ui.painter(), rect, tex, img_aspect, rounding);
 }
 
 fn draw_thin_progress(ui: &mut egui::Ui, fraction: f32, height: f32, fill: egui::Color32) {
@@ -1526,12 +1498,16 @@ fn draw_thin_progress(ui: &mut egui::Ui, fraction: f32, height: f32, fill: egui:
     }
 }
 
-fn decode_artwork_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
+fn decode_artwork_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<(egui::TextureHandle, f32)> {
     let img = image::load_from_memory(bytes).ok()?;
-    let resized = img.thumbnail(160, 160).to_rgba8();
-    let size = [resized.width() as usize, resized.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
-    Some(ctx.load_texture("album_art", color_image, egui::TextureOptions::LINEAR))
+    let resized = img.thumbnail(512, 512).to_rgba8();
+    let w = resized.width().max(1);
+    let h = resized.height().max(1);
+    let aspect = w as f32 / h as f32;
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], resized.as_raw());
+    let tex = ctx.load_texture("album_art", color_image, egui::TextureOptions::LINEAR);
+    Some((tex, aspect))
 }
 
 fn format_ms(ms: i64) -> String {

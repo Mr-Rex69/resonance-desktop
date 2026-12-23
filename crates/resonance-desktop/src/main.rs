@@ -34,7 +34,8 @@ fn main() -> eframe::Result<()> {
         .with_title("Resonance")
         .with_app_id("resonance-desktop")
         .with_inner_size(initial_size)
-        .with_resizable(false)
+        .with_min_inner_size([120.0, 120.0])
+        .with_resizable(true)
         .with_decorations(!initial_cfg.mini_mode)
         .with_icon(icon::window_icon());
     if initial_cfg.mini_mode {

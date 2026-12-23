@@ -26,18 +26,6 @@ pub fn icon_button(
     }
 }
 
-/// Left arrow icon (back navigation).
-pub fn draw_back_arrow(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let stroke = Stroke::new(2.0_f32, color);
-    let mid_y = rect.center().y;
-    let left = pos2(rect.left() + 1.0, mid_y);
-    let right = pos2(rect.right() - 1.0, mid_y);
-    let head = rect.height() * 0.34;
-    painter.line_segment([left, right], stroke);
-    painter.line_segment([left, pos2(left.x + head, mid_y - head)], stroke);
-    painter.line_segment([left, pos2(left.x + head, mid_y + head)], stroke);
-}
-
 /// Clean gear icon (settings).
 pub fn draw_gear(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
@@ -107,4 +95,44 @@ pub fn draw_update_arrow(painter: &egui::Painter, rect: Rect, color: Color32) {
         ],
         stroke,
     );
+}
+
+/// Crisp X close icon.
+pub fn draw_close_x(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.9_f32, color);
+    let r = rect.shrink(rect.width() * 0.14);
+    painter.line_segment([r.left_top(), r.right_bottom()], stroke);
+    painter.line_segment([r.right_top(), r.left_bottom()], stroke);
+}
+
+/// Translucent overlay icon button used on the hover bar in mini-player mode.
+pub fn overlay_icon_button(
+    ui: &mut Ui,
+    box_size: f32,
+    tooltip: &str,
+    draw: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(box_size, box_size), Sense::click());
+    let bg = if resp.hovered() || resp.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(28, 28, 36, 235)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 15, 18, 185)
+    };
+    ui.painter().rect_filled(rect, 7.0, bg);
+    ui.painter().rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        egui::StrokeKind::Inside,
+    );
+    draw(
+        ui.painter(),
+        rect.shrink(box_size * 0.24),
+        Color32::from_rgb(244, 244, 247),
+    );
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
