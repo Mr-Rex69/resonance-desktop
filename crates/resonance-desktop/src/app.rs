@@ -3,20 +3,21 @@ use std::time::Duration;
 use eframe::egui;
 use resonance_core::{
     Config, DEFAULT_BASE_URL, DISCORD_APP_ID, DiscordStatus, EngineCommand, EngineHandle,
-    EngineSnapshot, LogBuffer, TrackSnapshot, autostart, config,
-    platform_supports_domain_filtering,
+    EngineSnapshot, LogBuffer, TrackSnapshot, UpdateState, autostart, config, current_version,
+    open_url, platform_supports_domain_filtering,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
+use crate::icons_ui;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD, BG_ELEVATED,
     BORDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::tray::{TrayAction, TrayHandle, TrayState};
 
-pub const DASHBOARD_SIZE: [f32; 2] = [392.0, 262.0];
-pub const MINI_SIZE: [f32; 2] = [328.0, 86.0];
-pub const SETTINGS_SIZE: [f32; 2] = [436.0, 560.0];
+pub const DASHBOARD_SIZE: [f32; 2] = [480.0, 336.0];
+pub const MINI_SIZE: [f32; 2] = [396.0, 108.0];
+pub const SETTINGS_SIZE: [f32; 2] = [528.0, 660.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -26,8 +27,9 @@ enum View {
 }
 
 pub struct ResonanceApp {
-    rt: tokio::runtime::Runtime,
     engine: EngineHandle,
+    engine_thread: Option<std::thread::JoinHandle<()>>,
+    engine_stop: Option<oneshot::Sender<()>>,
     snap_rx: watch::Receiver<EngineSnapshot>,
     snap: EngineSnapshot,
     logs: LogBuffer,
@@ -35,6 +37,7 @@ pub struct ResonanceApp {
 
     view: View,
     last_applied_view: Option<View>,
+    window_visible: bool,
     allow_close: bool,
 
     // Decoded album art cache
@@ -61,8 +64,9 @@ pub struct ResonanceApp {
 impl ResonanceApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        rt: tokio::runtime::Runtime,
         engine: EngineHandle,
+        engine_thread: std::thread::JoinHandle<()>,
+        engine_stop: oneshot::Sender<()>,
         snap_rx: watch::Receiver<EngineSnapshot>,
         logs: LogBuffer,
         tray: TrayHandle,
@@ -79,14 +83,16 @@ impl ResonanceApp {
         let base_url_input = snap.config.effective_base_url().to_string();
 
         Self {
-            rt,
             engine,
+            engine_thread: Some(engine_thread),
+            engine_stop: Some(engine_stop),
             snap_rx,
             snap,
             logs,
             tray,
             view: initial_view,
             last_applied_view: None,
+            window_visible: true,
             allow_close: false,
             art_key: None,
             art_tex: None,
@@ -109,7 +115,8 @@ impl ResonanceApp {
         if self.view == next {
             return;
         }
-        let mini_changed = (self.view == View::Mini) != (next == View::Mini);
+        let prev = self.view;
+        let mini_changed = (prev == View::Mini) != (next == View::Mini);
         self.view = next;
         self.apply_viewport_for_view(ctx);
 
@@ -121,6 +128,9 @@ impl ResonanceApp {
             self.domain_error = None;
             self.logs_copied_feedback = false;
             self.engine.send(EngineCommand::RefreshSources);
+            self.engine.send(EngineCommand::SetDiagnosticsActive(true));
+        } else if prev == View::Settings {
+            self.engine.send(EngineCommand::SetDiagnosticsActive(false));
         }
 
         if mini_changed {
@@ -167,6 +177,7 @@ impl ResonanceApp {
         while let Some(action) = self.tray.try_recv() {
             match action {
                 TrayAction::Show => {
+                    self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if self.view == View::Mini {
@@ -174,6 +185,7 @@ impl ResonanceApp {
                     }
                 }
                 TrayAction::ToggleMini => {
+                    self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     let next = if self.view == View::Mini {
                         View::Dashboard
@@ -219,14 +231,23 @@ impl ResonanceApp {
         }
     }
 
+    fn shutdown_engine_blocking(&mut self) {
+        if let Some(stop_tx) = self.engine_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        if let Some(handle) = self.engine_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn quit_gracefully(&mut self, ctx: &egui::Context) {
         self.allow_close = true;
-        self.rt.block_on(self.engine.shutdown());
+        self.shutdown_engine_blocking();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Slim top bar.
+        // Slim top bar with custom vector icons (zero missing glyphs).
         ui.horizontal(|ui| {
             let dot_color = if self.snap.logged_in {
                 ACCENT_GREEN
@@ -236,7 +257,7 @@ impl ResonanceApp {
             theme::status_dot(
                 ui,
                 dot_color,
-                4.0,
+                5.0,
                 if self.snap.logged_in {
                     "Signed in to Resonance"
                 } else {
@@ -245,36 +266,57 @@ impl ResonanceApp {
             );
             ui.label(
                 egui::RichText::new("Resonance")
-                    .size(14.0)
+                    .size(16.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
+            ui.label(
+                egui::RichText::new(format!("v{}", current_version()))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("⚙").size(14.0).color(TEXT_SECONDARY))
-                            .frame(false),
-                    )
-                    .on_hover_text("Settings")
-                    .clicked()
+                if icons_ui::icon_button(
+                    ui,
+                    "btn_settings",
+                    30.0,
+                    "Settings",
+                    icons_ui::draw_gear,
+                )
+                .clicked()
                 {
                     self.set_view(ctx, View::Settings);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("◱").size(13.0).color(TEXT_SECONDARY))
-                            .frame(false),
-                    )
-                    .on_hover_text("Floating mini-player")
-                    .clicked()
+                if icons_ui::icon_button(
+                    ui,
+                    "btn_mini",
+                    30.0,
+                    "Floating mini-player",
+                    icons_ui::draw_mini_icon,
+                )
+                .clicked()
                 {
                     self.set_view(ctx, View::Mini);
+                }
+                if matches!(
+                    self.snap.update_state,
+                    UpdateState::Available(_) | UpdateState::Ready { .. }
+                ) && icons_ui::icon_button(
+                    ui,
+                    "btn_update_dot",
+                    30.0,
+                    "Update available — open Settings",
+                    |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
+                )
+                .clicked()
+                {
+                    self.set_view(ctx, View::Settings);
                 }
                 if self.snap.queued_count > 0 {
                     ui.label(
                         egui::RichText::new(format!("{} queued", self.snap.queued_count))
-                            .size(11.0)
+                            .size(12.0)
                             .color(ACCENT_AMBER),
                     );
                 }
@@ -283,6 +325,8 @@ impl ResonanceApp {
 
         ui.add_space(6.0);
 
+        self.render_update_banner(ui, ctx);
+
         if !self.snap.logged_in {
             self.render_login_card(ui);
             return;
@@ -290,42 +334,44 @@ impl ResonanceApp {
 
         // Hero Now Playing card.
         theme::card_frame().show(ui, |ui| {
-            ui.set_min_height(132.0);
+            ui.set_min_height(166.0);
             if let Some(track) = self.snap.current_track.clone() {
                 self.render_now_playing_hero(ui, &track);
             } else {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(26.0);
+                    ui.add_space(34.0);
                     if let Some(ref err) = self.snap.media_error {
                         ui.label(
                             egui::RichText::new("Media watcher unavailable")
-                                .size(14.0)
+                                .size(16.0)
                                 .strong()
                                 .color(ACCENT_RED),
                         );
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(err).size(11.5).color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(err).size(12.5).color(TEXT_MUTED));
                     } else if self.snap.config.allowed_players.is_empty() {
                         ui.label(
                             egui::RichText::new("No sources selected")
-                                .size(14.0)
+                                .size(16.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Pick a music player in Settings to start scrobbling.")
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
+                            egui::RichText::new(
+                                "Pick a music player in Settings to start scrobbling.",
+                            )
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         if ui.button("Open Settings").clicked() {
                             self.set_view(ctx, View::Settings);
                         }
                     } else {
                         ui.label(
                             egui::RichText::new("Nothing playing")
-                                .size(14.5)
+                                .size(16.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
@@ -333,18 +379,18 @@ impl ResonanceApp {
                         ui.label(
                             egui::RichText::new(format!(
                                 "Watching as {}",
-                                self.snap.config.username.as_deref().unwrap_or("—")
+                                self.snap.config.username.as_deref().unwrap_or("-")
                             ))
-                            .size(11.5)
+                            .size(13.0)
                             .color(TEXT_MUTED),
                         );
                     }
-                    ui.add_space(18.0);
+                    ui.add_space(24.0);
                 });
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         // Quick-toggle bottom strip.
         ui.horizontal(|ui| {
@@ -387,38 +433,118 @@ impl ResonanceApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (label, color) = match &self.snap.discord_status {
-                    DiscordStatus::Connected => ("DC ●", ACCENT_DISCORD),
-                    DiscordStatus::Error(_) => ("DC !", ACCENT_AMBER),
-                    DiscordStatus::Disabled => ("DC ○", TEXT_MUTED),
-                    DiscordStatus::Disconnected => ("DC ·", TEXT_MUTED),
+                let dc_dot = match &self.snap.discord_status {
+                    DiscordStatus::Connected => ACCENT_DISCORD,
+                    DiscordStatus::Error(_) => ACCENT_AMBER,
+                    _ => TEXT_MUTED,
                 };
-                ui.label(egui::RichText::new(label).size(10.5).color(color))
+                ui.label(egui::RichText::new("DC").size(11.5).color(dc_dot))
                     .on_hover_text(&dc_tip);
-                let (np_lbl, np_col) = if self.snap.now_playing_active {
-                    ("RS ●", ACCENT_GREEN)
+                theme::status_dot(ui, dc_dot, 3.5, &dc_tip);
+
+                ui.add_space(4.0);
+                let np_dot = if self.snap.now_playing_active {
+                    ACCENT_GREEN
                 } else {
-                    ("RS ·", TEXT_MUTED)
+                    TEXT_MUTED
                 };
-                ui.label(egui::RichText::new(np_lbl).size(10.5).color(np_col))
-                    .on_hover_text(if self.snap.now_playing_active {
-                        "Live on Resonance"
-                    } else {
-                        "Not broadcasting Now Playing"
-                    });
+                let np_tip = if self.snap.now_playing_active {
+                    "Live on Resonance"
+                } else {
+                    "Not broadcasting Now Playing"
+                };
+                ui.label(egui::RichText::new("RS").size(11.5).color(np_dot))
+                    .on_hover_text(np_tip);
+                theme::status_dot(ui, np_dot, 3.5, np_tip);
             });
         });
     }
 
+    fn render_update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let state = self.snap.update_state.clone();
+        match state {
+            UpdateState::Available(info) => {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(52, 211, 153, 24))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(52, 211, 153, 100),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Update v{} available", info.version))
+                                    .size(12.5)
+                                    .color(ACCENT_GREEN),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if info.asset.is_some() {
+                                        if ui.small_button("Download").clicked() {
+                                            self.engine.send(EngineCommand::DownloadUpdate);
+                                        }
+                                    } else if ui.small_button("Open release").clicked() {
+                                        open_url(&info.release_url);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            UpdateState::Ready { version, .. } => {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(52, 211, 153, 28))
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT_GREEN))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("v{version} ready to install"))
+                                    .size(12.5)
+                                    .color(ACCENT_GREEN),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Install & restart").clicked() {
+                                        self.trigger_install_update(ctx);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_install_update(&mut self, ctx: &egui::Context) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt
+            && let Ok(should_quit) = rt.block_on(self.engine.install_update())
+            && should_quit
+        {
+            self.quit_gracefully(ctx);
+        }
+    }
+
     fn render_now_playing_hero(&self, ui: &mut egui::Ui, track: &TrackSnapshot) {
         ui.horizontal_top(|ui| {
-            draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(68.0, 68.0), 9.0);
-            ui.add_space(4.0);
+            draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(86.0, 86.0), 10.0);
+            ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&track.title)
-                            .size(15.5)
+                            .size(18.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     )
@@ -427,7 +553,7 @@ impl ResonanceApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&track.artist)
-                            .size(13.0)
+                            .size(14.5)
                             .color(TEXT_SECONDARY),
                     )
                     .truncate(),
@@ -436,20 +562,20 @@ impl ResonanceApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&track.album)
-                                .size(11.5)
+                                .size(12.5)
                                 .color(TEXT_MUTED),
                         )
                         .truncate(),
                     );
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let state_color = if track.playing {
                         ACCENT_GREEN
                     } else {
                         TEXT_MUTED
                     };
-                    theme::status_dot(ui, state_color, 3.0, "");
+                    theme::status_dot(ui, state_color, 3.5, "");
                     let source_label = if !track.identity.is_empty() {
                         &track.identity
                     } else {
@@ -461,14 +587,14 @@ impl ResonanceApp {
                             if track.playing { "Playing" } else { "Paused" },
                             source_label
                         ))
-                        .size(11.0)
+                        .size(12.0)
                         .color(TEXT_MUTED),
                     );
                 });
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
         let pos_ms = track.interpolated_position_ms();
         let dur_ms = track.duration_ms;
@@ -477,30 +603,33 @@ impl ResonanceApp {
         } else {
             0.0
         };
-        draw_thin_progress(ui, progress, 4.0, ACCENT_GREEN);
+        draw_thin_progress(ui, progress, 6.0, ACCENT_GREEN);
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let time_text = if dur_ms > 0 {
                 format!("{} / {}", format_ms(pos_ms), format_ms(dur_ms))
             } else {
                 format_ms(pos_ms)
             };
-            ui.label(egui::RichText::new(time_text).size(11.0).color(TEXT_MUTED));
+            ui.label(egui::RichText::new(time_text).size(12.0).color(TEXT_MUTED));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if track.submitted {
                     ui.label(
-                        egui::RichText::new("✓ Scrobbled")
-                            .size(11.0)
+                        egui::RichText::new("Scrobbled")
+                            .size(12.0)
                             .color(ACCENT_GREEN),
                     );
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                    icons_ui::draw_check(ui.painter(), rect, ACCENT_GREEN);
                 } else {
                     let elapsed = track.interpolated_elapsed_secs();
                     let rem = (track.threshold_secs - elapsed).max(0.0).ceil() as i64;
                     ui.label(
                         egui::RichText::new(format!("Scrobble in {}", format_secs(rem)))
-                            .size(11.0)
+                            .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
                 }
@@ -519,19 +648,19 @@ impl ResonanceApp {
         }
 
         let panel_rect = ui.max_rect();
-        ui.painter().rect_filled(panel_rect, 10.0, BG_CARD);
+        ui.painter().rect_filled(panel_rect, 12.0, BG_CARD);
         ui.painter().rect_stroke(
             panel_rect,
-            10.0,
+            12.0,
             egui::Stroke::new(1.0_f32, BORDER),
             egui::StrokeKind::Inside,
         );
 
-        let inner = panel_rect.shrink2(egui::vec2(10.0, 9.0));
+        let inner = panel_rect.shrink2(egui::vec2(12.0, 12.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.horizontal(|ui| {
-                draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(52.0, 52.0), 7.0);
-                ui.add_space(4.0);
+                draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(66.0, 66.0), 8.0);
+                ui.add_space(6.0);
 
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -541,12 +670,12 @@ impl ResonanceApp {
                             .as_ref()
                             .map(|t| t.title.as_str())
                             .unwrap_or("Nothing playing");
-                        let max_title_w = (ui.available_width() - 34.0).max(40.0);
-                        ui.allocate_ui(egui::vec2(max_title_w, 18.0), |ui| {
+                        let max_title_w = (ui.available_width() - 36.0).max(60.0);
+                        ui.allocate_ui(egui::vec2(max_title_w, 22.0), |ui| {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(title)
-                                        .size(13.0)
+                                        .size(15.0)
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 )
@@ -554,15 +683,14 @@ impl ResonanceApp {
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("⤢").size(12.5).color(TEXT_SECONDARY),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Expand to dashboard")
-                                .clicked()
+                            if icons_ui::icon_button(
+                                ui,
+                                "btn_expand_mini",
+                                28.0,
+                                "Expand to dashboard",
+                                icons_ui::draw_expand_icon,
+                            )
+                            .clicked()
                             {
                                 self.set_view(ctx, View::Dashboard);
                             }
@@ -582,13 +710,13 @@ impl ResonanceApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(subtitle)
-                                .size(11.5)
+                                .size(13.0)
                                 .color(TEXT_SECONDARY),
                         )
                         .truncate(),
                     );
 
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if let Some(ref track) = self.snap.current_track {
                             let scrobble_col = if track.submitted {
@@ -601,7 +729,7 @@ impl ResonanceApp {
                             theme::status_dot(
                                 ui,
                                 scrobble_col,
-                                3.0,
+                                3.5,
                                 if track.submitted {
                                     "Scrobbled"
                                 } else {
@@ -610,25 +738,24 @@ impl ResonanceApp {
                             );
                         }
                         if self.snap.now_playing_active {
-                            theme::status_dot(ui, ACCENT_GREEN, 3.0, "Now Playing live");
+                            theme::status_dot(ui, ACCENT_GREEN, 3.5, "Now Playing live");
                         }
                         if self.snap.discord_status == DiscordStatus::Connected {
-                            theme::status_dot(ui, ACCENT_DISCORD, 3.0, "Discord connected");
+                            theme::status_dot(ui, ACCENT_DISCORD, 3.5, "Discord connected");
                         }
                     });
                 });
             });
         });
 
-        // Thin progress bar pinned to the bottom edge.
         if let Some(ref track) = self.snap.current_track
             && track.duration_ms > 0
         {
             let frac = (track.interpolated_position_ms() as f32 / track.duration_ms as f32)
                 .clamp(0.0, 1.0);
             let bar_rect = egui::Rect::from_min_max(
-                egui::pos2(panel_rect.left() + 10.0, panel_rect.bottom() - 6.0),
-                egui::pos2(panel_rect.right() - 10.0, panel_rect.bottom() - 3.0),
+                egui::pos2(panel_rect.left() + 12.0, panel_rect.bottom() - 8.0),
+                egui::pos2(panel_rect.right() - 12.0, panel_rect.bottom() - 4.0),
             );
             ui.painter().rect_filled(bar_rect, 2.0, BG_ELEVATED);
             let fill_rect = egui::Rect::from_min_max(
@@ -643,7 +770,7 @@ impl ResonanceApp {
         theme::card_frame().show(ui, |ui| {
             ui.label(
                 egui::RichText::new("Sign in to Resonance")
-                    .size(14.0)
+                    .size(16.0)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
@@ -661,9 +788,7 @@ impl ResonanceApp {
                     .desired_width(f32::INFINITY),
             );
 
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_login_server, "Custom server");
-            });
+            ui.checkbox(&mut self.show_login_server, "Custom server");
             if self.show_login_server {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.login_base_url)
@@ -673,7 +798,7 @@ impl ResonanceApp {
             }
 
             if let Some(ref err) = self.snap.last_auth_error {
-                ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+                ui.label(egui::RichText::new(err).size(12.5).color(ACCENT_RED));
             }
 
             ui.add_space(4.0);
@@ -681,7 +806,7 @@ impl ResonanceApp {
                 && !self.login_username.trim().is_empty()
                 && !self.login_password.is_empty();
             let btn_text = if self.snap.auth_busy {
-                "Signing in…"
+                "Signing in..."
             } else {
                 "Sign in"
             };
@@ -705,42 +830,155 @@ impl ResonanceApp {
 
     fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("← Back").size(12.5).color(TEXT_SECONDARY))
-                        .frame(false),
-                )
-                .clicked()
+            if icons_ui::icon_button(
+                ui,
+                "btn_back",
+                32.0,
+                "Back to dashboard",
+                icons_ui::draw_back_arrow,
+            )
+            .clicked()
             {
                 self.set_view(ctx, View::Dashboard);
             }
             ui.label(
                 egui::RichText::new("Settings")
-                    .size(15.0)
+                    .size(18.0)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.render_settings_updates(ui, ctx);
+                ui.add_space(10.0);
                 self.render_settings_account(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_sources(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_domains(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_queue(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_integrations(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_general(ui);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 self.render_settings_diagnostics(ui, ctx);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
             });
+    }
+
+    fn render_settings_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        theme::card_frame().show(ui, |ui| {
+            let state = self.snap.update_state.clone();
+            ui.horizontal(|ui| {
+                section_heading(ui, "Updates");
+                ui.label(
+                    egui::RichText::new(format!("v{}", current_version()))
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let busy = matches!(
+                        state,
+                        UpdateState::Checking | UpdateState::Downloading { .. }
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Check for updates"))
+                        .clicked()
+                    {
+                        self.engine.send(EngineCommand::CheckForUpdates);
+                    }
+                });
+            });
+
+            match state {
+                UpdateState::Idle => {
+                    ui.label(
+                        egui::RichText::new("Checks GitHub releases automatically.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                UpdateState::Checking => {
+                    ui.label(
+                        egui::RichText::new("Checking GitHub...")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                UpdateState::UpToDate => {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        icons_ui::draw_check(ui.painter(), rect, ACCENT_GREEN);
+                        ui.label(
+                            egui::RichText::new("You are on the latest version.")
+                                .size(12.5)
+                                .color(ACCENT_GREEN),
+                        );
+                    });
+                }
+                UpdateState::Available(info) => {
+                    ui.label(
+                        egui::RichText::new(format!("Version {} is available.", info.version))
+                            .size(13.0)
+                            .strong()
+                            .color(ACCENT_GREEN),
+                    );
+                    if let Some(ref notes) = info.notes {
+                        let preview: String = notes.chars().take(240).collect();
+                        ui.label(
+                            egui::RichText::new(preview)
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if info.asset.is_some() && ui.button("Download update").clicked() {
+                            self.engine.send(EngineCommand::DownloadUpdate);
+                        }
+                        if ui.button("Open release page").clicked() {
+                            open_url(&info.release_url);
+                        }
+                    });
+                }
+                UpdateState::Downloading { version, fraction } => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Downloading v{} ({:.0}%)...",
+                            version,
+                            fraction * 100.0
+                        ))
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    draw_thin_progress(ui, fraction, 6.0, ACCENT_GREEN);
+                }
+                UpdateState::Ready { version, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("v{version} downloaded and verified."))
+                                .size(12.5)
+                                .color(ACCENT_GREEN),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Install & restart").clicked() {
+                                self.trigger_install_update(ctx);
+                            }
+                        });
+                    });
+                }
+                UpdateState::Failed(msg) => {
+                    ui.label(egui::RichText::new(msg).size(12.0).color(ACCENT_RED));
+                }
+            }
+        });
     }
 
     fn render_settings_account(&mut self, ui: &mut egui::Ui) {
@@ -751,14 +989,14 @@ impl ResonanceApp {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(
-                                self.snap.config.username.as_deref().unwrap_or("—"),
+                                self.snap.config.username.as_deref().unwrap_or("-"),
                             )
-                            .size(13.5)
+                            .size(15.0)
                             .strong(),
                         );
                         ui.label(
                             egui::RichText::new(self.snap.config.effective_base_url())
-                                .size(11.0)
+                                .size(12.0)
                                 .color(TEXT_MUTED),
                         );
                     });
@@ -779,7 +1017,7 @@ impl ResonanceApp {
             ui.horizontal(|ui| {
                 section_heading(ui, "Sources");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Refresh").clicked() {
+                    if ui.button("Refresh").clicked() {
                         self.engine.send(EngineCommand::RefreshSources);
                     }
                 });
@@ -801,7 +1039,7 @@ impl ResonanceApp {
                 if sources.is_empty() {
                     ui.label(
                         egui::RichText::new("No active media players detected right now.")
-                            .size(11.5)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                     );
                 } else {
@@ -836,7 +1074,7 @@ impl ResonanceApp {
                     egui::RichText::new(
                         "Note: Windows SMTC does not expose browser tab URLs, so filtering on Windows is app-level only.",
                     )
-                    .size(11.0)
+                    .size(12.0)
                     .color(ACCENT_AMBER),
                 );
             }
@@ -844,9 +1082,13 @@ impl ResonanceApp {
             let domains = self.snap.config.allowed_domains.clone();
             for domain in domains {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&domain).size(12.0).color(TEXT_SECONDARY));
+                    ui.label(
+                        egui::RichText::new(&domain)
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Remove").clicked() {
+                        if ui.button("Remove").clicked() {
                             let mut cfg = self.snap.config.clone();
                             cfg.allowed_domains.retain(|d| d != &domain);
                             self.push_config(cfg);
@@ -860,7 +1102,7 @@ impl ResonanceApp {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.domain_input)
                         .hint_text("e.g. music.youtube.com or *")
-                        .desired_width((ui.available_width() - 56.0).max(120.0)),
+                        .desired_width((ui.available_width() - 68.0).max(140.0)),
                 );
                 let add_clicked = ui.button("Add").clicked()
                     || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
@@ -881,7 +1123,7 @@ impl ResonanceApp {
                 }
             });
             if let Some(ref err) = self.domain_error {
-                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+                ui.label(egui::RichText::new(err).size(12.0).color(ACCENT_RED));
             }
         });
     }
@@ -892,7 +1134,7 @@ impl ResonanceApp {
                 section_heading(ui, &format!("Queue ({})", self.snap.queued_count));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(self.snap.queued_count > 0, egui::Button::new("Retry now").small())
+                        .add_enabled(self.snap.queued_count > 0, egui::Button::new("Retry now"))
                         .clicked()
                     {
                         self.engine.send(EngineCommand::RetryQueueNow);
@@ -903,13 +1145,13 @@ impl ResonanceApp {
             if self.snap.queued_items.is_empty() {
                 ui.label(
                     egui::RichText::new("No pending scrobbles.")
-                        .size(11.5)
+                        .size(12.5)
                         .color(TEXT_MUTED),
                 );
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("queue_scroll")
-                    .max_height(120.0)
+                    .max_height(130.0)
                     .show(ui, |ui| {
                         for item in &self.snap.queued_items {
                             ui.horizontal(|ui| {
@@ -919,7 +1161,7 @@ impl ResonanceApp {
                                             "{} — {}",
                                             item.title, item.artist
                                         ))
-                                        .size(11.5)
+                                        .size(12.5)
                                         .color(TEXT_PRIMARY),
                                     )
                                     .truncate(),
@@ -929,7 +1171,7 @@ impl ResonanceApp {
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(format!("{}x", item.attempts))
-                                                .size(10.5)
+                                                .size(11.5)
                                                 .color(TEXT_MUTED),
                                         );
                                     },
@@ -946,7 +1188,10 @@ impl ResonanceApp {
             section_heading(ui, "Integrations");
 
             let mut np = self.snap.config.share_now_playing;
-            if ui.checkbox(&mut np, "Share live Now Playing on Resonance").changed() {
+            if ui
+                .checkbox(&mut np, "Share live Now Playing on Resonance")
+                .changed()
+            {
                 let mut cfg = self.snap.config.clone();
                 cfg.share_now_playing = np;
                 self.push_config(cfg);
@@ -961,11 +1206,11 @@ impl ResonanceApp {
 
             let (dc_msg, dc_col) = match &self.snap.discord_status {
                 DiscordStatus::Disabled => ("Disabled".to_string(), TEXT_MUTED),
-                DiscordStatus::Disconnected => ("Waiting for Discord…".to_string(), TEXT_MUTED),
+                DiscordStatus::Disconnected => ("Waiting for Discord...".to_string(), TEXT_MUTED),
                 DiscordStatus::Connected => ("Connected".to_string(), ACCENT_DISCORD),
                 DiscordStatus::Error(e) => (e.clone(), ACCENT_AMBER),
             };
-            ui.label(egui::RichText::new(dc_msg).size(11.0).color(dc_col));
+            ui.label(egui::RichText::new(dc_msg).size(12.0).color(dc_col));
         });
     }
 
@@ -988,11 +1233,14 @@ impl ResonanceApp {
                 }
             }
             if let Some(ref err) = self.autostart_error {
-                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+                ui.label(egui::RichText::new(err).size(12.0).color(ACCENT_RED));
             }
 
             let mut tray_close = self.snap.config.minimize_to_tray;
-            if ui.checkbox(&mut tray_close, "Minimize to system tray on close").changed() {
+            if ui
+                .checkbox(&mut tray_close, "Minimize to system tray on close")
+                .changed()
+            {
                 let mut cfg = self.snap.config.clone();
                 cfg.minimize_to_tray = tray_close;
                 self.push_config(cfg);
@@ -1001,7 +1249,7 @@ impl ResonanceApp {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new("Discord App ID")
-                    .size(11.5)
+                    .size(12.5)
                     .color(TEXT_SECONDARY),
             );
             ui.add(
@@ -1013,7 +1261,7 @@ impl ResonanceApp {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Resonance Base URL")
-                    .size(11.5)
+                    .size(12.5)
                     .color(TEXT_SECONDARY),
             );
             ui.add(
@@ -1022,9 +1270,9 @@ impl ResonanceApp {
                     .desired_width(f32::INFINITY),
             );
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.small_button("Save advanced").clicked() {
+                if ui.button("Save advanced").clicked() {
                     match config::normalize_base_url(&self.base_url_input) {
                         Ok(normalized_url) => {
                             let app_id = self.discord_app_id_input.trim();
@@ -1047,7 +1295,7 @@ impl ResonanceApp {
                         }
                     }
                 }
-                if ui.small_button("Reset defaults").clicked() {
+                if ui.button("Reset defaults").clicked() {
                     self.base_url_input = DEFAULT_BASE_URL.to_string();
                     self.discord_app_id_input = DISCORD_APP_ID.to_string();
                     let mut cfg = self.snap.config.clone();
@@ -1058,11 +1306,11 @@ impl ResonanceApp {
                     self.advanced_saved_msg = Some("Reset to defaults.".to_string());
                 }
                 if let Some(ref msg) = self.advanced_saved_msg {
-                    ui.label(egui::RichText::new(msg).size(11.0).color(ACCENT_GREEN));
+                    ui.label(egui::RichText::new(msg).size(12.0).color(ACCENT_GREEN));
                 }
             });
             if let Some(ref err) = self.advanced_error {
-                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+                ui.label(egui::RichText::new(err).size(12.0).color(ACCENT_RED));
             }
         });
     }
@@ -1073,7 +1321,7 @@ impl ResonanceApp {
             ui.horizontal(|ui| {
                 section_heading(ui, "Diagnostics");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear").clicked() {
+                    if ui.button("Clear").clicked() {
                         self.logs.clear();
                         self.logs_copied_feedback = false;
                     }
@@ -1082,50 +1330,59 @@ impl ResonanceApp {
                     } else {
                         "Copy logs"
                     };
-                    if ui.small_button(copy_label).clicked() {
+                    if ui.button(copy_label).clicked() {
                         ctx.copy_text(lines.join("\n"));
                         self.logs_copied_feedback = true;
                     }
                 });
             });
 
-            let ram_mb = self.snap.memory_bytes as f64 / (1024.0 * 1024.0);
+            let rss_mb = self.snap.memory_bytes as f64 / (1024.0 * 1024.0);
+            let priv_mb = self.snap.private_memory_bytes as f64 / (1024.0 * 1024.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("RAM: {ram_mb:.1} MB"))
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                );
+                let mem_text = if self.snap.private_memory_bytes > 0 {
+                    format!("RSS: {rss_mb:.1} MB (Heap: {priv_mb:.1} MB)")
+                } else {
+                    format!("RAM: {rss_mb:.1} MB")
+                };
+                ui.label(egui::RichText::new(mem_text).size(12.0).color(TEXT_SECONDARY));
                 ui.label(egui::RichText::new("·").color(TEXT_MUTED));
                 ui.label(
                     egui::RichText::new(format!("CPU: {:.1}%", self.snap.cpu_percent))
-                        .size(11.5)
+                        .size(12.0)
                         .color(TEXT_SECONDARY),
                 );
                 ui.label(egui::RichText::new("·").color(TEXT_MUTED));
                 ui.label(
                     egui::RichText::new(format!("Up: {}", format_uptime(self.snap.uptime_secs)))
-                        .size(11.5)
+                        .size(12.0)
                         .color(TEXT_SECONDARY),
                 );
             });
+            if self.snap.private_memory_bytes > 0 {
+                ui.label(
+                    egui::RichText::new("Note: RSS includes shared OpenGL/Mesa driver libraries mapped by the window.")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+            }
 
             ui.add_space(4.0);
             egui::Frame::new()
                 .fill(BG_BASE)
                 .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(6))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("logs_scroll")
-                        .max_height(130.0)
+                        .max_height(145.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             if lines.is_empty() {
                                 ui.label(
                                     egui::RichText::new("No log entries yet.")
-                                        .size(10.5)
+                                        .size(11.5)
                                         .monospace()
                                         .color(TEXT_MUTED),
                                 );
@@ -1133,7 +1390,7 @@ impl ResonanceApp {
                                 for line in &lines {
                                     ui.label(
                                         egui::RichText::new(line)
-                                            .size(10.5)
+                                            .size(11.5)
                                             .monospace()
                                             .color(TEXT_SECONDARY),
                                     );
@@ -1161,11 +1418,12 @@ impl eframe::App for ResonanceApp {
         // Handle close button -> hide to tray unless explicit Quit.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.snap.config.minimize_to_tray {
+                self.window_visible = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 self.allow_close = true;
-                self.rt.block_on(self.engine.shutdown());
+                self.shutdown_engine_blocking();
             }
         }
 
@@ -1173,31 +1431,35 @@ impl eframe::App for ResonanceApp {
         let frame = if is_mini {
             egui::Frame::new().fill(BG_BASE)
         } else {
-            egui::Frame::new().fill(BG_BASE).inner_margin(egui::Margin::same(12))
+            egui::Frame::new()
+                .fill(BG_BASE)
+                .inner_margin(egui::Margin::same(16))
         };
 
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.view {
-            View::Dashboard => self.render_dashboard(ui, ctx),
-            View::Mini => self.render_mini(ui, ctx),
-            View::Settings => self.render_settings(ui, ctx),
-        });
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ctx, |ui| match self.view {
+                View::Dashboard => self.render_dashboard(ui, ctx),
+                View::Mini => self.render_mini(ui, ctx),
+                View::Settings => self.render_settings(ui, ctx),
+            });
 
-        // Smoothly repaint progress bar while actively playing.
-        if self
-            .snap
-            .current_track
-            .as_ref()
-            .is_some_and(|t| t.playing)
+        // Only repaint on a gentle 1s timer while visible and actively playing;
+        // when hidden in tray or idle, wait silently for real engine/tray events.
+        if self.window_visible
+            && self
+                .snap
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.playing)
         {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        } else {
-            ctx.request_repaint_after(Duration::from_secs(2));
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.allow_close {
-            self.rt.block_on(self.engine.shutdown());
+            self.shutdown_engine_blocking();
         }
     }
 }
@@ -1205,7 +1467,7 @@ impl eframe::App for ResonanceApp {
 fn section_heading(ui: &mut egui::Ui, title: &str) {
     ui.label(
         egui::RichText::new(title)
-            .size(12.5)
+            .size(14.5)
             .strong()
             .color(TEXT_PRIMARY),
     );
@@ -1233,27 +1495,24 @@ fn draw_artwork(
             egui::Stroke::new(1.0_f32, BORDER),
             egui::StrokeKind::Inside,
         );
-        // Crisp concentric ring placeholder matching the app icon.
         let c = rect.center();
         ui.painter().circle_stroke(
             c,
             size.x * 0.28,
-            egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(52, 211, 153, 80)),
+            egui::Stroke::new(
+                1.8_f32,
+                egui::Color32::from_rgba_unmultiplied(52, 211, 153, 95),
+            ),
         );
         ui.painter().circle_filled(
             c,
-            size.x * 0.09,
-            egui::Color32::from_rgba_unmultiplied(52, 211, 153, 180),
+            size.x * 0.095,
+            egui::Color32::from_rgba_unmultiplied(52, 211, 153, 195),
         );
     }
 }
 
-fn draw_thin_progress(
-    ui: &mut egui::Ui,
-    fraction: f32,
-    height: f32,
-    fill: egui::Color32,
-) {
+fn draw_thin_progress(ui: &mut egui::Ui, fraction: f32, height: f32, fill: egui::Color32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     ui.painter().rect_filled(rect, height * 0.5, BG_ELEVATED);

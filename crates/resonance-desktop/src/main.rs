@@ -2,14 +2,26 @@
 
 mod app;
 mod icon;
+mod icons_ui;
 mod theme;
 mod tray;
+
+use std::sync::mpsc;
 
 use app::{DASHBOARD_SIZE, MINI_SIZE, ResonanceApp};
 use resonance_core::{config, init_logging, spawn_engine};
 use tray::{TrayHandle, TrayState};
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--export-icon" {
+        let size = 256;
+        let rgba = icon::generate_rgba_icon(size);
+        let img = image::RgbaImage::from_raw(size, size, rgba).expect("valid icon buffer");
+        img.save(&args[2]).expect("failed to save icon PNG");
+        return Ok(());
+    }
+
     let logs = init_logging();
     let initial_cfg = config::read_config().unwrap_or_default();
     let initial_size = if initial_cfg.mini_mode {
@@ -17,12 +29,6 @@ fn main() -> eframe::Result<()> {
     } else {
         DASHBOARD_SIZE
     };
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("failed to initialize Tokio runtime");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Resonance")
@@ -46,14 +52,36 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             let egui_ctx = cc.egui_ctx.clone();
-            let wake_engine = {
-                let ctx = egui_ctx.clone();
-                move || ctx.request_repaint()
-            };
-            let (engine, snap_rx) = spawn_engine(rt.handle(), wake_engine);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+            // Dedicated single-threaded Tokio runtime for minimal RAM and CPU overhead.
+            let engine_thread = std::thread::Builder::new()
+                .name("resonance-engine".to_string())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("failed to initialize Tokio runtime");
+                    let wake_engine = {
+                        let ctx = egui_ctx;
+                        move || ctx.request_repaint()
+                    };
+                    let (engine, snap_rx) = spawn_engine(rt.handle(), wake_engine);
+                    let shutdown_handle = engine.clone();
+                    let _ = ready_tx.send((engine, snap_rx));
+
+                    rt.block_on(async move {
+                        let _ = stop_rx.await;
+                        shutdown_handle.shutdown().await;
+                    });
+                })
+                .expect("failed to spawn engine thread");
+
+            let (engine, snap_rx) = ready_rx.recv().expect("engine failed to start");
 
             let wake_tray = {
-                let ctx = egui_ctx;
+                let ctx = cc.egui_ctx.clone();
                 move || ctx.request_repaint()
             };
             let tray = TrayHandle::try_new(
@@ -66,7 +94,13 @@ fn main() -> eframe::Result<()> {
             );
 
             Ok(Box::new(ResonanceApp::new(
-                cc, rt, engine, snap_rx, logs, tray,
+                cc,
+                engine,
+                engine_thread,
+                stop_tx,
+                snap_rx,
+                logs,
+                tray,
             )))
         }),
     )

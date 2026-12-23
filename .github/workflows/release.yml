@@ -47,9 +47,10 @@ jobs:
 
           # .deb
           DEB_DIR="$(mktemp -d)"
-          mkdir -p "$DEB_DIR/DEBIAN" "$DEB_DIR/usr/bin" "$DEB_DIR/usr/share/applications"
+          mkdir -p "$DEB_DIR/DEBIAN" "$DEB_DIR/usr/bin" "$DEB_DIR/usr/share/applications" "$DEB_DIR/usr/share/icons/hicolor/256x256/apps"
           cp target/release/resonance-desktop "$DEB_DIR/usr/bin/resonance-desktop"
           chmod 755 "$DEB_DIR/usr/bin/resonance-desktop"
+          ./target/release/resonance-desktop --export-icon "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/resonance-desktop.png"
           cat > "$DEB_DIR/DEBIAN/control" <<EOF
           Package: resonance-desktop
           Version: ${VERSION}
@@ -65,6 +66,7 @@ jobs:
           Name=Resonance
           Comment=Scrobbling, Now Playing, and Discord Rich Presence for Resonance
           Exec=resonance-desktop
+          Icon=resonance-desktop
           Terminal=false
           Categories=AudioVideo;Audio;
           StartupWMClass=resonance-desktop
@@ -83,7 +85,7 @@ jobs:
           chmod 755 "$APPDIR/AppRun"
           cp "$DEB_DIR/usr/share/applications/resonance-desktop.desktop" "$APPDIR/resonance-desktop.desktop"
           cp "$DEB_DIR/usr/share/applications/resonance-desktop.desktop" "$APPDIR/usr/share/applications/resonance-desktop.desktop"
-          printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\n' | base64 -d > "$APPDIR/resonance-desktop.png"
+          cp "$DEB_DIR/usr/share/icons/hicolor/256x256/apps/resonance-desktop.png" "$APPDIR/resonance-desktop.png"
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run "$APPDIR" "dist/resonance-desktop-${VERSION}-linux-x86_64.AppImage"

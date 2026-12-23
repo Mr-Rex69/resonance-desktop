@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 use crate::api::{ListenDelivery, ListenPayload, ResonanceApi};
@@ -13,14 +12,17 @@ use crate::discord::{DiscordPresence, DiscordStatus, PresenceTrack};
 use crate::keyring_store;
 use crate::media::{MediaEvent, MediaSource, PlatformWatcher, PlayerSnapshot};
 use crate::queue::{QueuedListen, ScrobbleQueue, now_unix_secs};
+use crate::updater::{self, UpdateState};
 
 const IDLE_RESYNC_SECS: u64 = 15;
 const ACTIVE_POSITION_SYNC_SECS: u64 = 4;
 const NOW_PLAYING_REFRESH_SECS: u64 = 60;
 const NOW_PLAYING_EXPIRY_SECS: u64 = 180;
 const SIGNAL_COALESCE_MS: u64 = 15;
-const MAX_ARTWORK_BYTES_CACHE: usize = 32;
-const DIAG_INTERVAL_SECS: u64 = 2;
+const MAX_ARTWORK_BYTES_CACHE: usize = 16;
+const DIAG_INTERVAL_SECS: u64 = 3;
+const FIRST_UPDATE_CHECK_SECS: u64 = 10;
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct TrackState {
@@ -183,7 +185,9 @@ pub struct EngineSnapshot {
     pub queued_count: usize,
     pub queued_items: Vec<QueuedListen>,
     pub available_sources: Vec<MediaSource>,
+    pub update_state: UpdateState,
     pub memory_bytes: u64,
+    pub private_memory_bytes: u64,
     pub cpu_percent: f32,
     pub uptime_secs: u64,
 }
@@ -204,7 +208,9 @@ impl Default for EngineSnapshot {
             queued_count: 0,
             queued_items: Vec::new(),
             available_sources: Vec::new(),
+            update_state: UpdateState::Idle,
             memory_bytes: 0,
+            private_memory_bytes: 0,
             cpu_percent: 0.0,
             uptime_secs: 0,
         }
@@ -222,6 +228,10 @@ pub enum EngineCommand {
     UpdateConfig(Config),
     RefreshSources,
     RetryQueueNow,
+    SetDiagnosticsActive(bool),
+    CheckForUpdates,
+    DownloadUpdate,
+    InstallUpdate(oneshot::Sender<Result<bool>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -233,6 +243,15 @@ pub struct EngineHandle {
 impl EngineHandle {
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.tx.try_send(cmd);
+    }
+
+    pub async fn install_update(&self) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCommand::InstallUpdate(tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("engine stopped"))?;
+        rx.await.map_err(|_| anyhow::anyhow!("update aborted"))?
     }
 
     pub async fn shutdown(&self) {
@@ -314,6 +333,8 @@ async fn run_engine(
     notify_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<()> {
     let started_at = Instant::now();
+    updater::clear_updates_dir();
+
     let mut cfg = read_config().unwrap_or_default();
     let mut auth = load_auth_from_keyring(&cfg);
     let mut api = ResonanceApi::new(cfg.effective_base_url())?;
@@ -335,6 +356,19 @@ async fn run_engine(
     );
 
     let (presence_tx, mut feedback_rx, ack_rx_holder) = spawn_presence_worker();
+    let (update_tx, mut update_rx) = mpsc::channel::<UpdateState>(16);
+
+    // Schedule initial and periodic GitHub update checks.
+    {
+        let tx = update_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(FIRST_UPDATE_CHECK_SECS)).await;
+            loop {
+                spawn_update_check(tx.clone());
+                tokio::time::sleep(Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS)).await;
+            }
+        });
+    }
 
     let (mut watcher, mut media_rx, mut media_error) = match PlatformWatcher::connect().await {
         Ok((w, rx)) => (Some(w), Some(rx), None),
@@ -350,13 +384,8 @@ async fn run_engine(
         Vec::new()
     };
 
-    let mut sys = System::new();
-    let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing().with_memory().with_cpu(),
-    );
+    let mut diag = DiagnosticsSampler::new();
+    let mut diagnostics_active = false;
 
     let mut state = EngineSnapshot {
         config: cfg.clone(),
@@ -372,7 +401,6 @@ async fn run_engine(
         ..Default::default()
     };
     refresh_queue_state(&queue, &mut state).await;
-    refresh_diag(&mut sys, pid, started_at, &mut state);
     push_snapshot(&snap_tx, &notify_ui, &state);
 
     let mut active: Option<TrackState> = None;
@@ -466,9 +494,9 @@ async fn run_engine(
             push_snapshot(&snap_tx, &notify_ui, &state);
         }
 
-        if last_diag.elapsed() >= Duration::from_secs(DIAG_INTERVAL_SECS) {
+        if diagnostics_active && last_diag.elapsed() >= Duration::from_secs(DIAG_INTERVAL_SECS) {
             last_diag = Instant::now();
-            refresh_diag(&mut sys, pid, started_at, &mut state);
+            diag.refresh(started_at, &mut state);
             push_snapshot(&snap_tx, &notify_ui, &state);
         }
 
@@ -499,9 +527,13 @@ async fn run_engine(
             Duration::from_secs(86_400)
         };
 
-        let diag_sleep = Duration::from_secs(DIAG_INTERVAL_SECS)
-            .saturating_sub(last_diag.elapsed())
-            .max(Duration::from_millis(100));
+        let diag_sleep = if diagnostics_active {
+            Duration::from_secs(DIAG_INTERVAL_SECS)
+                .saturating_sub(last_diag.elapsed())
+                .max(Duration::from_millis(100))
+        } else {
+            Duration::from_secs(86_400)
+        };
 
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
@@ -645,6 +677,69 @@ async fn run_engine(
                         refresh_queue_state(&queue, &mut state).await;
                         push_snapshot(&snap_tx, &notify_ui, &state);
                     }
+                    EngineCommand::SetDiagnosticsActive(active_flag) => {
+                        diagnostics_active = active_flag;
+                        if active_flag {
+                            last_diag = Instant::now();
+                            diag.refresh(started_at, &mut state);
+                            push_snapshot(&snap_tx, &notify_ui, &state);
+                        }
+                    }
+                    EngineCommand::CheckForUpdates => {
+                        if !matches!(state.update_state, UpdateState::Checking | UpdateState::Downloading { .. }) {
+                            state.update_state = UpdateState::Checking;
+                            push_snapshot(&snap_tx, &notify_ui, &state);
+                            spawn_update_check(update_tx.clone());
+                        }
+                    }
+                    EngineCommand::DownloadUpdate => {
+                        if let UpdateState::Available(ref info) = state.update_state
+                            && let Some(ref asset) = info.asset
+                        {
+                            let version = info.version.clone();
+                            let asset = asset.clone();
+                            state.update_state = UpdateState::Downloading {
+                                version: version.clone(),
+                                fraction: 0.0,
+                            };
+                            push_snapshot(&snap_tx, &notify_ui, &state);
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let tx_prog = tx.clone();
+                                let ver_prog = version.clone();
+                                match updater::download_update(&asset, move |frac| {
+                                    let _ = tx_prog.try_send(UpdateState::Downloading {
+                                        version: ver_prog.clone(),
+                                        fraction: frac,
+                                    });
+                                })
+                                .await
+                                {
+                                    Ok(path) => {
+                                        log::info!("Update {version} downloaded to {}", path.display());
+                                        let _ = tx
+                                            .send(UpdateState::Ready { version, path })
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        log::warn!("Update download failed: {err}");
+                                        let _ = tx.send(UpdateState::Failed(err.to_string())).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    EngineCommand::InstallUpdate(ack) => {
+                        let result = match &state.update_state {
+                            UpdateState::Ready { path, .. } => updater::apply_update(path),
+                            _ => Err(anyhow::anyhow!("No downloaded update ready")),
+                        };
+                        if let Err(ref err) = result {
+                            state.update_state = UpdateState::Failed(err.to_string());
+                            push_snapshot(&snap_tx, &notify_ui, &state);
+                        }
+                        let _ = ack.send(result);
+                    }
                     EngineCommand::Shutdown(ack) => {
                         pending_shutdown_ack = Some(ack);
                         break;
@@ -689,6 +784,10 @@ async fn run_engine(
                         state.artwork_bytes = fb.artwork_bytes;
                     }
                 }
+                push_snapshot(&snap_tx, &notify_ui, &state);
+            }
+            Some(next_upd) = update_rx.recv() => {
+                state.update_state = next_upd;
                 push_snapshot(&snap_tx, &notify_ui, &state);
             }
             _ = delivery_changed.notified() => {
@@ -1130,17 +1229,117 @@ async fn refresh_queue_state(queue: &Mutex<ScrobbleQueue>, state: &mut EngineSna
     state.queued_items = q.list_pending(50).unwrap_or_default();
 }
 
-fn refresh_diag(sys: &mut System, pid: Pid, started_at: Instant, state: &mut EngineSnapshot) {
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing().with_memory().with_cpu(),
-    );
-    if let Some(proc_) = sys.process(pid) {
-        state.memory_bytes = proc_.memory();
-        state.cpu_percent = proc_.cpu_usage();
+fn spawn_update_check(tx: mpsc::Sender<UpdateState>) {
+    tokio::spawn(async move {
+        match updater::check_for_update().await {
+            Ok(Some(info)) => {
+                log::info!("Update available: v{}", info.version);
+                let _ = tx.send(UpdateState::Available(info)).await;
+            }
+            Ok(None) => {
+                let _ = tx.send(UpdateState::UpToDate).await;
+            }
+            Err(err) => {
+                log::debug!("Update check failed: {err}");
+                let _ = tx.send(UpdateState::Failed(err.to_string())).await;
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+struct DiagnosticsSampler {
+    last_cpu_secs: f64,
+    last_wall: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl DiagnosticsSampler {
+    fn new() -> Self {
+        Self {
+            last_cpu_secs: read_proc_cpu_secs(),
+            last_wall: Instant::now(),
+        }
     }
-    state.uptime_secs = started_at.elapsed().as_secs();
+
+    fn refresh(&mut self, started_at: Instant, state: &mut EngineSnapshot) {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let mut rss_kb: u64 = 0;
+            let mut anon_kb: u64 = 0;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+                    anon_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            state.memory_bytes = rss_kb * 1024;
+            state.private_memory_bytes = anon_kb * 1024;
+        }
+        let now_cpu = read_proc_cpu_secs();
+        let now_wall = Instant::now();
+        let wall_delta = now_wall.saturating_duration_since(self.last_wall).as_secs_f64();
+        if wall_delta > 0.05 {
+            state.cpu_percent = (((now_cpu - self.last_cpu_secs).max(0.0) / wall_delta) * 100.0) as f32;
+            self.last_cpu_secs = now_cpu;
+            self.last_wall = now_wall;
+        }
+        state.uptime_secs = started_at.elapsed().as_secs();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_cpu_secs() -> f64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some(after_comm) = stat.rfind(')') else {
+        return 0.0;
+    };
+    let fields: Vec<&str> = stat[after_comm + 1..].split_whitespace().collect();
+    // After ')': index 11 = utime, 12 = stime (in clock ticks).
+    let utime: f64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let stime: f64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    (utime + stime) / 100.0
+}
+
+#[cfg(not(target_os = "linux"))]
+struct DiagnosticsSampler {
+    sys: Option<sysinfo::System>,
+    pid: sysinfo::Pid,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl DiagnosticsSampler {
+    fn new() -> Self {
+        Self {
+            sys: None,
+            pid: sysinfo::Pid::from_u32(std::process::id()),
+        }
+    }
+
+    fn refresh(&mut self, started_at: Instant, state: &mut EngineSnapshot) {
+        let sys = self.sys.get_or_insert_with(sysinfo::System::new);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[self.pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_memory().with_cpu(),
+        );
+        if let Some(proc_) = sys.process(self.pid) {
+            state.memory_bytes = proc_.memory();
+            state.private_memory_bytes = 0;
+            state.cpu_percent = proc_.cpu_usage();
+        }
+        state.uptime_secs = started_at.elapsed().as_secs();
+    }
 }
 
 fn push_snapshot(
