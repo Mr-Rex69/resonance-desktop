@@ -125,12 +125,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             arch: arm64
-          - os: macos-13
+            run_tests: true
+          - os: macos-latest
             target: x86_64-apple-darwin
             arch: x64
+            run_tests: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -139,6 +141,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
+        if: matrix.run_tests
         run: cargo test --workspace --target ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin resonance-desktop
@@ -148,7 +151,7 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
-            VERSION="0.1.0"
+            VERSION="1.0.0"
           fi
           mkdir -p dist "Resonance.app/Contents/MacOS" "Resonance.app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/resonance-desktop" "Resonance.app/Contents/MacOS/resonance-desktop"
