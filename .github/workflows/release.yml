@@ -1,0 +1,199 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            fuse libfuse2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release --bin resonance-desktop
+      - name: Package tar.gz, .deb, and AppImage
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
+            VERSION="0.1.0"
+          fi
+          mkdir -p dist
+
+          # tar.gz
+          tar -C target/release -czf "dist/resonance-desktop-${VERSION}-linux-x86_64.tar.gz" resonance-desktop
+
+          # .deb
+          DEB_DIR="$(mktemp -d)"
+          mkdir -p "$DEB_DIR/DEBIAN" "$DEB_DIR/usr/bin" "$DEB_DIR/usr/share/applications"
+          cp target/release/resonance-desktop "$DEB_DIR/usr/bin/resonance-desktop"
+          chmod 755 "$DEB_DIR/usr/bin/resonance-desktop"
+          cat > "$DEB_DIR/DEBIAN/control" <<EOF
+          Package: resonance-desktop
+          Version: ${VERSION}
+          Section: sound
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Mr-Rex69
+          Description: Minimal pure-Rust desktop client for Resonance
+          EOF
+          cat > "$DEB_DIR/usr/share/applications/resonance-desktop.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Resonance
+          Comment=Scrobbling, Now Playing, and Discord Rich Presence for Resonance
+          Exec=resonance-desktop
+          Terminal=false
+          Categories=AudioVideo;Audio;
+          StartupWMClass=resonance-desktop
+          EOF
+          dpkg-deb --build "$DEB_DIR" "dist/resonance-desktop-${VERSION}-linux-amd64.deb"
+
+          # AppImage
+          APPDIR="$(mktemp -d)/Resonance.AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications"
+          cp target/release/resonance-desktop "$APPDIR/usr/bin/resonance-desktop"
+          chmod 755 "$APPDIR/usr/bin/resonance-desktop"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/resonance-desktop" "$@"
+          EOF
+          chmod 755 "$APPDIR/AppRun"
+          cp "$DEB_DIR/usr/share/applications/resonance-desktop.desktop" "$APPDIR/resonance-desktop.desktop"
+          cp "$DEB_DIR/usr/share/applications/resonance-desktop.desktop" "$APPDIR/usr/share/applications/resonance-desktop.desktop"
+          printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\n' | base64 -d > "$APPDIR/resonance-desktop.png"
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run "$APPDIR" "dist/resonance-desktop-${VERSION}-linux-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: linux-x86_64
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release --bin resonance-desktop
+      - name: Package portable .exe and .zip
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          if ($version -eq "main" -or -not $version) { $version = "0.1.0" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/resonance-desktop.exe "dist/resonance-desktop-$version-windows-x86_64.exe"
+          Compress-Archive -Path target/release/resonance-desktop.exe -DestinationPath "dist/resonance-desktop-$version-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            arch: arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace --target ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin resonance-desktop
+      - name: Package .app in .dmg
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
+            VERSION="0.1.0"
+          fi
+          mkdir -p dist "Resonance.app/Contents/MacOS" "Resonance.app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/resonance-desktop" "Resonance.app/Contents/MacOS/resonance-desktop"
+          chmod +x "Resonance.app/Contents/MacOS/resonance-desktop"
+          cat > "Resonance.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Resonance</string>
+            <key>CFBundleDisplayName</key>
+            <string>Resonance</string>
+            <key>CFBundleIdentifier</key>
+            <string>pm.env.resonance.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>resonance-desktop</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSAppleEventsUsageDescription</key>
+            <string>Resonance reads currently playing track metadata from your music players and browsers.</string>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname "Resonance" -srcfolder Resonance.app -ov -format UDZO "dist/resonance-desktop-${VERSION}-macos-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true

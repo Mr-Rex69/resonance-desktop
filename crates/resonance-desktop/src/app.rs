@@ -1,0 +1,1300 @@
+use std::time::Duration;
+
+use eframe::egui;
+use resonance_core::{
+    Config, DEFAULT_BASE_URL, DISCORD_APP_ID, DiscordStatus, EngineCommand, EngineHandle,
+    EngineSnapshot, LogBuffer, TrackSnapshot, autostart, config,
+    platform_supports_domain_filtering,
+};
+use tokio::sync::watch;
+
+use crate::theme::{
+    self, ACCENT_AMBER, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD, BG_ELEVATED,
+    BORDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::tray::{TrayAction, TrayHandle, TrayState};
+
+pub const DASHBOARD_SIZE: [f32; 2] = [392.0, 262.0];
+pub const MINI_SIZE: [f32; 2] = [328.0, 86.0];
+pub const SETTINGS_SIZE: [f32; 2] = [436.0, 560.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Dashboard,
+    Mini,
+    Settings,
+}
+
+pub struct ResonanceApp {
+    rt: tokio::runtime::Runtime,
+    engine: EngineHandle,
+    snap_rx: watch::Receiver<EngineSnapshot>,
+    snap: EngineSnapshot,
+    logs: LogBuffer,
+    tray: TrayHandle,
+
+    view: View,
+    last_applied_view: Option<View>,
+    allow_close: bool,
+
+    // Decoded album art cache
+    art_key: Option<(String, String, String)>,
+    art_tex: Option<egui::TextureHandle>,
+
+    // Login form state
+    login_base_url: String,
+    login_username: String,
+    login_password: String,
+    show_login_server: bool,
+
+    // Settings form state
+    domain_input: String,
+    domain_error: Option<String>,
+    discord_app_id_input: String,
+    base_url_input: String,
+    advanced_error: Option<String>,
+    advanced_saved_msg: Option<String>,
+    autostart_error: Option<String>,
+    logs_copied_feedback: bool,
+}
+
+impl ResonanceApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        rt: tokio::runtime::Runtime,
+        engine: EngineHandle,
+        snap_rx: watch::Receiver<EngineSnapshot>,
+        logs: LogBuffer,
+        tray: TrayHandle,
+    ) -> Self {
+        theme::apply_dark_theme(&cc.egui_ctx);
+        let snap = snap_rx.borrow().clone();
+        let initial_view = if snap.config.mini_mode {
+            View::Mini
+        } else {
+            View::Dashboard
+        };
+        let login_base_url = snap.config.effective_base_url().to_string();
+        let discord_app_id_input = snap.config.effective_discord_app_id().to_string();
+        let base_url_input = snap.config.effective_base_url().to_string();
+
+        Self {
+            rt,
+            engine,
+            snap_rx,
+            snap,
+            logs,
+            tray,
+            view: initial_view,
+            last_applied_view: None,
+            allow_close: false,
+            art_key: None,
+            art_tex: None,
+            login_base_url,
+            login_username: String::new(),
+            login_password: String::new(),
+            show_login_server: false,
+            domain_input: String::new(),
+            domain_error: None,
+            discord_app_id_input,
+            base_url_input,
+            advanced_error: None,
+            advanced_saved_msg: None,
+            autostart_error: None,
+            logs_copied_feedback: false,
+        }
+    }
+
+    fn set_view(&mut self, ctx: &egui::Context, next: View) {
+        if self.view == next {
+            return;
+        }
+        let mini_changed = (self.view == View::Mini) != (next == View::Mini);
+        self.view = next;
+        self.apply_viewport_for_view(ctx);
+
+        if next == View::Settings {
+            self.discord_app_id_input = self.snap.config.effective_discord_app_id().to_string();
+            self.base_url_input = self.snap.config.effective_base_url().to_string();
+            self.advanced_error = None;
+            self.advanced_saved_msg = None;
+            self.domain_error = None;
+            self.logs_copied_feedback = false;
+            self.engine.send(EngineCommand::RefreshSources);
+        }
+
+        if mini_changed {
+            let mut cfg = self.snap.config.clone();
+            cfg.mini_mode = next == View::Mini;
+            self.push_config(cfg);
+        }
+    }
+
+    fn apply_viewport_for_view(&mut self, ctx: &egui::Context) {
+        let (size, decorations, level, resizable) = match self.view {
+            View::Dashboard => (
+                egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
+                true,
+                egui::WindowLevel::Normal,
+                false,
+            ),
+            View::Mini => (
+                egui::vec2(MINI_SIZE[0], MINI_SIZE[1]),
+                false,
+                egui::WindowLevel::AlwaysOnTop,
+                false,
+            ),
+            View::Settings => (
+                egui::vec2(SETTINGS_SIZE[0], SETTINGS_SIZE[1]),
+                true,
+                egui::WindowLevel::Normal,
+                true,
+            ),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(decorations));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(resizable));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        self.last_applied_view = Some(self.view);
+    }
+
+    fn push_config(&mut self, cfg: Config) {
+        self.snap.config = cfg.clone();
+        self.engine.send(EngineCommand::UpdateConfig(cfg));
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        while let Some(action) = self.tray.try_recv() {
+            match action {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.view == View::Mini {
+                        self.set_view(ctx, View::Dashboard);
+                    }
+                }
+                TrayAction::ToggleMini => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    let next = if self.view == View::Mini {
+                        View::Dashboard
+                    } else {
+                        View::Mini
+                    };
+                    self.set_view(ctx, next);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::ToggleNowPlaying => {
+                    let mut cfg = self.snap.config.clone();
+                    cfg.share_now_playing = !cfg.share_now_playing;
+                    self.push_config(cfg);
+                }
+                TrayAction::ToggleDiscord => {
+                    let mut cfg = self.snap.config.clone();
+                    cfg.discord_enabled = !cfg.discord_enabled;
+                    self.push_config(cfg);
+                }
+                TrayAction::Quit => {
+                    self.quit_gracefully(ctx);
+                }
+            }
+        }
+
+        self.tray.update(TrayState {
+            now_playing: self.snap.config.share_now_playing,
+            discord: self.snap.config.discord_enabled,
+            mini_mode: self.view == View::Mini,
+        });
+    }
+
+    fn sync_artwork(&mut self, ctx: &egui::Context) {
+        if self.snap.artwork_key == self.art_key {
+            return;
+        }
+        self.art_key = self.snap.artwork_key.clone();
+        self.art_tex = None;
+        if let Some(ref bytes) = self.snap.artwork_bytes
+            && let Some(tex) = decode_artwork_texture(ctx, bytes)
+        {
+            self.art_tex = Some(tex);
+        }
+    }
+
+    fn quit_gracefully(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        self.rt.block_on(self.engine.shutdown());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Slim top bar.
+        ui.horizontal(|ui| {
+            let dot_color = if self.snap.logged_in {
+                ACCENT_GREEN
+            } else {
+                ACCENT_AMBER
+            };
+            theme::status_dot(
+                ui,
+                dot_color,
+                4.0,
+                if self.snap.logged_in {
+                    "Signed in to Resonance"
+                } else {
+                    "Not signed in"
+                },
+            );
+            ui.label(
+                egui::RichText::new("Resonance")
+                    .size(14.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("⚙").size(14.0).color(TEXT_SECONDARY))
+                            .frame(false),
+                    )
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
+                    self.set_view(ctx, View::Settings);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("◱").size(13.0).color(TEXT_SECONDARY))
+                            .frame(false),
+                    )
+                    .on_hover_text("Floating mini-player")
+                    .clicked()
+                {
+                    self.set_view(ctx, View::Mini);
+                }
+                if self.snap.queued_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} queued", self.snap.queued_count))
+                            .size(11.0)
+                            .color(ACCENT_AMBER),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        if !self.snap.logged_in {
+            self.render_login_card(ui);
+            return;
+        }
+
+        // Hero Now Playing card.
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_height(132.0);
+            if let Some(track) = self.snap.current_track.clone() {
+                self.render_now_playing_hero(ui, &track);
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(26.0);
+                    if let Some(ref err) = self.snap.media_error {
+                        ui.label(
+                            egui::RichText::new("Media watcher unavailable")
+                                .size(14.0)
+                                .strong()
+                                .color(ACCENT_RED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(err).size(11.5).color(TEXT_MUTED));
+                    } else if self.snap.config.allowed_players.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No sources selected")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Pick a music player in Settings to start scrobbling.")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+                        if ui.button("Open Settings").clicked() {
+                            self.set_view(ctx, View::Settings);
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Nothing playing")
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Watching as {}",
+                                self.snap.config.username.as_deref().unwrap_or("—")
+                            ))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.add_space(18.0);
+                });
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Quick-toggle bottom strip.
+        ui.horizontal(|ui| {
+            let np_on = self.snap.config.share_now_playing;
+            if theme::pill_button(ui, "Now Playing", np_on, ACCENT_GREEN)
+                .on_hover_text("Toggle live website Now Playing")
+                .clicked()
+            {
+                let mut cfg = self.snap.config.clone();
+                cfg.share_now_playing = !np_on;
+                self.push_config(cfg);
+            }
+
+            let dc_on = self.snap.config.discord_enabled;
+            let dc_color = match self.snap.discord_status {
+                DiscordStatus::Connected => ACCENT_DISCORD,
+                DiscordStatus::Error(_) => ACCENT_AMBER,
+                _ => ACCENT_DISCORD,
+            };
+            let dc_tip = match &self.snap.discord_status {
+                DiscordStatus::Disabled => "Discord Rich Presence is off".to_string(),
+                DiscordStatus::Connected => "Discord Rich Presence connected".to_string(),
+                DiscordStatus::Disconnected => "Waiting for Discord desktop app".to_string(),
+                DiscordStatus::Error(e) => e.clone(),
+            };
+            if theme::pill_button(ui, "Discord", dc_on, dc_color)
+                .on_hover_text(&dc_tip)
+                .clicked()
+            {
+                let mut cfg = self.snap.config.clone();
+                cfg.discord_enabled = !dc_on;
+                self.push_config(cfg);
+            }
+
+            if theme::pill_button(ui, "Mini", false, ACCENT_GREEN)
+                .on_hover_text("Switch to floating always-on-top mini-player")
+                .clicked()
+            {
+                self.set_view(ctx, View::Mini);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, color) = match &self.snap.discord_status {
+                    DiscordStatus::Connected => ("DC ●", ACCENT_DISCORD),
+                    DiscordStatus::Error(_) => ("DC !", ACCENT_AMBER),
+                    DiscordStatus::Disabled => ("DC ○", TEXT_MUTED),
+                    DiscordStatus::Disconnected => ("DC ·", TEXT_MUTED),
+                };
+                ui.label(egui::RichText::new(label).size(10.5).color(color))
+                    .on_hover_text(&dc_tip);
+                let (np_lbl, np_col) = if self.snap.now_playing_active {
+                    ("RS ●", ACCENT_GREEN)
+                } else {
+                    ("RS ·", TEXT_MUTED)
+                };
+                ui.label(egui::RichText::new(np_lbl).size(10.5).color(np_col))
+                    .on_hover_text(if self.snap.now_playing_active {
+                        "Live on Resonance"
+                    } else {
+                        "Not broadcasting Now Playing"
+                    });
+            });
+        });
+    }
+
+    fn render_now_playing_hero(&self, ui: &mut egui::Ui, track: &TrackSnapshot) {
+        ui.horizontal_top(|ui| {
+            draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(68.0, 68.0), 9.0);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&track.title)
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&track.artist)
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+                if !track.album.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&track.album)
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let state_color = if track.playing {
+                        ACCENT_GREEN
+                    } else {
+                        TEXT_MUTED
+                    };
+                    theme::status_dot(ui, state_color, 3.0, "");
+                    let source_label = if !track.identity.is_empty() {
+                        &track.identity
+                    } else {
+                        &track.player
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            if track.playing { "Playing" } else { "Paused" },
+                            source_label
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        let pos_ms = track.interpolated_position_ms();
+        let dur_ms = track.duration_ms;
+        let progress = if dur_ms > 0 {
+            (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        draw_thin_progress(ui, progress, 4.0, ACCENT_GREEN);
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let time_text = if dur_ms > 0 {
+                format!("{} / {}", format_ms(pos_ms), format_ms(dur_ms))
+            } else {
+                format_ms(pos_ms)
+            };
+            ui.label(egui::RichText::new(time_text).size(11.0).color(TEXT_MUTED));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if track.submitted {
+                    ui.label(
+                        egui::RichText::new("✓ Scrobbled")
+                            .size(11.0)
+                            .color(ACCENT_GREEN),
+                    );
+                } else {
+                    let elapsed = track.interpolated_elapsed_secs();
+                    let rem = (track.threshold_secs - elapsed).max(0.0).ceil() as i64;
+                    ui.label(
+                        egui::RichText::new(format!("Scrobble in {}", format_secs(rem)))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_mini(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let drag_resp = ui.interact(
+            ui.max_rect(),
+            egui::Id::new("mini_drag_bg"),
+            egui::Sense::drag(),
+        );
+        if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let panel_rect = ui.max_rect();
+        ui.painter().rect_filled(panel_rect, 10.0, BG_CARD);
+        ui.painter().rect_stroke(
+            panel_rect,
+            10.0,
+            egui::Stroke::new(1.0_f32, BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner = panel_rect.shrink2(egui::vec2(10.0, 9.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.horizontal(|ui| {
+                draw_artwork(ui, self.art_tex.as_ref(), egui::vec2(52.0, 52.0), 7.0);
+                ui.add_space(4.0);
+
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let title = self
+                            .snap
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.title.as_str())
+                            .unwrap_or("Nothing playing");
+                        let max_title_w = (ui.available_width() - 34.0).max(40.0);
+                        ui.allocate_ui(egui::vec2(max_title_w, 18.0), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("⤢").size(12.5).color(TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Expand to dashboard")
+                                .clicked()
+                            {
+                                self.set_view(ctx, View::Dashboard);
+                            }
+                        });
+                    });
+
+                    let subtitle = self
+                        .snap
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.artist.as_str())
+                        .unwrap_or(if self.snap.logged_in {
+                            "Resonance"
+                        } else {
+                            "Sign in from dashboard"
+                        });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subtitle)
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if let Some(ref track) = self.snap.current_track {
+                            let scrobble_col = if track.submitted {
+                                ACCENT_GREEN
+                            } else if track.playing {
+                                ACCENT_AMBER
+                            } else {
+                                TEXT_MUTED
+                            };
+                            theme::status_dot(
+                                ui,
+                                scrobble_col,
+                                3.0,
+                                if track.submitted {
+                                    "Scrobbled"
+                                } else {
+                                    "Scrobble pending"
+                                },
+                            );
+                        }
+                        if self.snap.now_playing_active {
+                            theme::status_dot(ui, ACCENT_GREEN, 3.0, "Now Playing live");
+                        }
+                        if self.snap.discord_status == DiscordStatus::Connected {
+                            theme::status_dot(ui, ACCENT_DISCORD, 3.0, "Discord connected");
+                        }
+                    });
+                });
+            });
+        });
+
+        // Thin progress bar pinned to the bottom edge.
+        if let Some(ref track) = self.snap.current_track
+            && track.duration_ms > 0
+        {
+            let frac = (track.interpolated_position_ms() as f32 / track.duration_ms as f32)
+                .clamp(0.0, 1.0);
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(panel_rect.left() + 10.0, panel_rect.bottom() - 6.0),
+                egui::pos2(panel_rect.right() - 10.0, panel_rect.bottom() - 3.0),
+            );
+            ui.painter().rect_filled(bar_rect, 2.0, BG_ELEVATED);
+            let fill_rect = egui::Rect::from_min_max(
+                bar_rect.min,
+                egui::pos2(bar_rect.left() + bar_rect.width() * frac, bar_rect.bottom()),
+            );
+            ui.painter().rect_filled(fill_rect, 2.0, ACCENT_GREEN);
+        }
+    }
+
+    fn render_login_card(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Sign in to Resonance")
+                    .size(14.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(6.0);
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.login_username)
+                    .hint_text("Username")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.login_password)
+                    .hint_text("Password")
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_login_server, "Custom server");
+            });
+            if self.show_login_server {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.login_base_url)
+                        .hint_text(DEFAULT_BASE_URL)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+
+            if let Some(ref err) = self.snap.last_auth_error {
+                ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+            }
+
+            ui.add_space(4.0);
+            let can_submit = !self.snap.auth_busy
+                && !self.login_username.trim().is_empty()
+                && !self.login_password.is_empty();
+            let btn_text = if self.snap.auth_busy {
+                "Signing in…"
+            } else {
+                "Sign in"
+            };
+            if ui
+                .add_enabled(can_submit, egui::Button::new(btn_text))
+                .clicked()
+            {
+                let base = if self.show_login_server {
+                    self.login_base_url.trim().to_string()
+                } else {
+                    DEFAULT_BASE_URL.to_string()
+                };
+                self.engine.send(EngineCommand::Login {
+                    base_url: base,
+                    username: self.login_username.trim().to_string(),
+                    password: std::mem::take(&mut self.login_password),
+                });
+            }
+        });
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("← Back").size(12.5).color(TEXT_SECONDARY))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                self.set_view(ctx, View::Dashboard);
+            }
+            ui.label(
+                egui::RichText::new("Settings")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+        });
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.render_settings_account(ui);
+                ui.add_space(8.0);
+                self.render_settings_sources(ui);
+                ui.add_space(8.0);
+                self.render_settings_domains(ui);
+                ui.add_space(8.0);
+                self.render_settings_queue(ui);
+                ui.add_space(8.0);
+                self.render_settings_integrations(ui);
+                ui.add_space(8.0);
+                self.render_settings_general(ui);
+                ui.add_space(8.0);
+                self.render_settings_diagnostics(ui, ctx);
+                ui.add_space(8.0);
+            });
+    }
+
+    fn render_settings_account(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            section_heading(ui, "Account");
+            if self.snap.logged_in {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                self.snap.config.username.as_deref().unwrap_or("—"),
+                            )
+                            .size(13.5)
+                            .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(self.snap.config.effective_base_url())
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Sign out").clicked() {
+                            self.engine.send(EngineCommand::Logout);
+                        }
+                    });
+                });
+            } else {
+                self.render_login_card(ui);
+            }
+        });
+    }
+
+    fn render_settings_sources(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_heading(ui, "Sources");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Refresh").clicked() {
+                        self.engine.send(EngineCommand::RefreshSources);
+                    }
+                });
+            });
+
+            let mut allow_any = self.snap.config.allowed_players.iter().any(|p| p == "*");
+            if ui.checkbox(&mut allow_any, "Allow any player (*)").changed() {
+                let mut cfg = self.snap.config.clone();
+                if allow_any {
+                    cfg.allowed_players = vec!["*".to_string()];
+                } else {
+                    cfg.allowed_players.retain(|p| p != "*");
+                }
+                self.push_config(cfg);
+            }
+
+            if !allow_any {
+                let sources = self.snap.available_sources.clone();
+                if sources.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No active media players detected right now.")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for src in sources {
+                        let mut enabled = self.snap.config.allowed_players.contains(&src.id);
+                        let label = if src.is_browser {
+                            format!("{} (browser)", src.display_name)
+                        } else {
+                            src.display_name.clone()
+                        };
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            let mut cfg = self.snap.config.clone();
+                            if enabled {
+                                cfg.allowed_players.push(src.id);
+                            } else {
+                                cfg.allowed_players.retain(|p| p != &src.id);
+                            }
+                            cfg.allowed_players = config::sorted_unique(cfg.allowed_players);
+                            self.push_config(cfg);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn render_settings_domains(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            section_heading(ui, "Browser Domains");
+            if !platform_supports_domain_filtering() {
+                ui.label(
+                    egui::RichText::new(
+                        "Note: Windows SMTC does not expose browser tab URLs, so filtering on Windows is app-level only.",
+                    )
+                    .size(11.0)
+                    .color(ACCENT_AMBER),
+                );
+            }
+
+            let domains = self.snap.config.allowed_domains.clone();
+            for domain in domains {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&domain).size(12.0).color(TEXT_SECONDARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            let mut cfg = self.snap.config.clone();
+                            cfg.allowed_domains.retain(|d| d != &domain);
+                            self.push_config(cfg);
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.domain_input)
+                        .hint_text("e.g. music.youtube.com or *")
+                        .desired_width((ui.available_width() - 56.0).max(120.0)),
+                );
+                let add_clicked = ui.button("Add").clicked()
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if add_clicked {
+                    match config::normalize_domain(&self.domain_input) {
+                        Ok(d) => {
+                            let mut cfg = self.snap.config.clone();
+                            cfg.allowed_domains.push(d);
+                            cfg.allowed_domains = config::sorted_unique(cfg.allowed_domains);
+                            self.push_config(cfg);
+                            self.domain_input.clear();
+                            self.domain_error = None;
+                        }
+                        Err(err) => {
+                            self.domain_error = Some(err.to_string());
+                        }
+                    }
+                }
+            });
+            if let Some(ref err) = self.domain_error {
+                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+            }
+        });
+    }
+
+    fn render_settings_queue(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_heading(ui, &format!("Queue ({})", self.snap.queued_count));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.snap.queued_count > 0, egui::Button::new("Retry now").small())
+                        .clicked()
+                    {
+                        self.engine.send(EngineCommand::RetryQueueNow);
+                    }
+                });
+            });
+
+            if self.snap.queued_items.is_empty() {
+                ui.label(
+                    egui::RichText::new("No pending scrobbles.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("queue_scroll")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for item in &self.snap.queued_items {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{} — {}",
+                                            item.title, item.artist
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}x", item.attempts))
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    });
+            }
+        });
+    }
+
+    fn render_settings_integrations(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            section_heading(ui, "Integrations");
+
+            let mut np = self.snap.config.share_now_playing;
+            if ui.checkbox(&mut np, "Share live Now Playing on Resonance").changed() {
+                let mut cfg = self.snap.config.clone();
+                cfg.share_now_playing = np;
+                self.push_config(cfg);
+            }
+
+            let mut dc = self.snap.config.discord_enabled;
+            if ui.checkbox(&mut dc, "Discord Rich Presence").changed() {
+                let mut cfg = self.snap.config.clone();
+                cfg.discord_enabled = dc;
+                self.push_config(cfg);
+            }
+
+            let (dc_msg, dc_col) = match &self.snap.discord_status {
+                DiscordStatus::Disabled => ("Disabled".to_string(), TEXT_MUTED),
+                DiscordStatus::Disconnected => ("Waiting for Discord…".to_string(), TEXT_MUTED),
+                DiscordStatus::Connected => ("Connected".to_string(), ACCENT_DISCORD),
+                DiscordStatus::Error(e) => (e.clone(), ACCENT_AMBER),
+            };
+            ui.label(egui::RichText::new(dc_msg).size(11.0).color(dc_col));
+        });
+    }
+
+    fn render_settings_general(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            section_heading(ui, "General & Advanced");
+
+            let mut auto = autostart::is_enabled();
+            if ui.checkbox(&mut auto, "Launch at login").changed() {
+                match autostart::set_enabled(auto) {
+                    Ok(()) => {
+                        self.autostart_error = None;
+                        let mut cfg = self.snap.config.clone();
+                        cfg.launch_at_login = auto;
+                        self.push_config(cfg);
+                    }
+                    Err(err) => {
+                        self.autostart_error = Some(err.to_string());
+                    }
+                }
+            }
+            if let Some(ref err) = self.autostart_error {
+                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+            }
+
+            let mut tray_close = self.snap.config.minimize_to_tray;
+            if ui.checkbox(&mut tray_close, "Minimize to system tray on close").changed() {
+                let mut cfg = self.snap.config.clone();
+                cfg.minimize_to_tray = tray_close;
+                self.push_config(cfg);
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Discord App ID")
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.discord_app_id_input)
+                    .hint_text(DISCORD_APP_ID)
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Resonance Base URL")
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.base_url_input)
+                    .hint_text(DEFAULT_BASE_URL)
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Save advanced").clicked() {
+                    match config::normalize_base_url(&self.base_url_input) {
+                        Ok(normalized_url) => {
+                            let app_id = self.discord_app_id_input.trim();
+                            let mut cfg = self.snap.config.clone();
+                            cfg.base_url = normalized_url;
+                            cfg.discord_app_id = if app_id.is_empty() {
+                                DISCORD_APP_ID.to_string()
+                            } else {
+                                app_id.to_string()
+                            };
+                            self.base_url_input = cfg.base_url.clone();
+                            self.discord_app_id_input = cfg.discord_app_id.clone();
+                            self.push_config(cfg);
+                            self.advanced_error = None;
+                            self.advanced_saved_msg = Some("Saved.".to_string());
+                        }
+                        Err(err) => {
+                            self.advanced_error = Some(err.to_string());
+                            self.advanced_saved_msg = None;
+                        }
+                    }
+                }
+                if ui.small_button("Reset defaults").clicked() {
+                    self.base_url_input = DEFAULT_BASE_URL.to_string();
+                    self.discord_app_id_input = DISCORD_APP_ID.to_string();
+                    let mut cfg = self.snap.config.clone();
+                    cfg.base_url = DEFAULT_BASE_URL.to_string();
+                    cfg.discord_app_id = DISCORD_APP_ID.to_string();
+                    self.push_config(cfg);
+                    self.advanced_error = None;
+                    self.advanced_saved_msg = Some("Reset to defaults.".to_string());
+                }
+                if let Some(ref msg) = self.advanced_saved_msg {
+                    ui.label(egui::RichText::new(msg).size(11.0).color(ACCENT_GREEN));
+                }
+            });
+            if let Some(ref err) = self.advanced_error {
+                ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+            }
+        });
+    }
+
+    fn render_settings_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        theme::card_frame().show(ui, |ui| {
+            let lines = self.logs.snapshot();
+            ui.horizontal(|ui| {
+                section_heading(ui, "Diagnostics");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Clear").clicked() {
+                        self.logs.clear();
+                        self.logs_copied_feedback = false;
+                    }
+                    let copy_label = if self.logs_copied_feedback {
+                        "Copied"
+                    } else {
+                        "Copy logs"
+                    };
+                    if ui.small_button(copy_label).clicked() {
+                        ctx.copy_text(lines.join("\n"));
+                        self.logs_copied_feedback = true;
+                    }
+                });
+            });
+
+            let ram_mb = self.snap.memory_bytes as f64 / (1024.0 * 1024.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("RAM: {ram_mb:.1} MB"))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.label(egui::RichText::new("·").color(TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(format!("CPU: {:.1}%", self.snap.cpu_percent))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.label(egui::RichText::new("·").color(TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(format!("Up: {}", format_uptime(self.snap.uptime_secs)))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(BG_BASE)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("logs_scroll")
+                        .max_height(130.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No log entries yet.")
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                );
+                            } else {
+                                for line in &lines {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                }
+                            }
+                        });
+                });
+        });
+    }
+}
+
+impl eframe::App for ResonanceApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_applied_view.is_none() {
+            self.apply_viewport_for_view(ctx);
+        }
+
+        if self.snap_rx.has_changed().unwrap_or(false) {
+            self.snap = self.snap_rx.borrow_and_update().clone();
+            self.sync_artwork(ctx);
+        }
+
+        self.poll_tray(ctx);
+
+        // Handle close button -> hide to tray unless explicit Quit.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.snap.config.minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.allow_close = true;
+                self.rt.block_on(self.engine.shutdown());
+            }
+        }
+
+        let is_mini = self.view == View::Mini;
+        let frame = if is_mini {
+            egui::Frame::new().fill(BG_BASE)
+        } else {
+            egui::Frame::new().fill(BG_BASE).inner_margin(egui::Margin::same(12))
+        };
+
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.view {
+            View::Dashboard => self.render_dashboard(ui, ctx),
+            View::Mini => self.render_mini(ui, ctx),
+            View::Settings => self.render_settings(ui, ctx),
+        });
+
+        // Smoothly repaint progress bar while actively playing.
+        if self
+            .snap
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.playing)
+        {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.allow_close {
+            self.rt.block_on(self.engine.shutdown());
+        }
+    }
+}
+
+fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(12.5)
+            .strong()
+            .color(TEXT_PRIMARY),
+    );
+}
+
+fn draw_artwork(
+    ui: &mut egui::Ui,
+    tex: Option<&egui::TextureHandle>,
+    size: egui::Vec2,
+    rounding: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if let Some(tex) = tex {
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        ui.painter().rect_filled(rect, rounding, BG_ELEVATED);
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0_f32, BORDER),
+            egui::StrokeKind::Inside,
+        );
+        // Crisp concentric ring placeholder matching the app icon.
+        let c = rect.center();
+        ui.painter().circle_stroke(
+            c,
+            size.x * 0.28,
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(52, 211, 153, 80)),
+        );
+        ui.painter().circle_filled(
+            c,
+            size.x * 0.09,
+            egui::Color32::from_rgba_unmultiplied(52, 211, 153, 180),
+        );
+    }
+}
+
+fn draw_thin_progress(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    height: f32,
+    fill: egui::Color32,
+) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, height * 0.5, BG_ELEVATED);
+    if fraction > 0.0 {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let fill_rect = egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(rect.left() + rect.width() * clamped, rect.bottom()),
+        );
+        ui.painter().rect_filled(fill_rect, height * 0.5, fill);
+    }
+}
+
+fn decode_artwork_texture(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = img.thumbnail(160, 160).to_rgba8();
+    let size = [resized.width() as usize, resized.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
+    Some(ctx.load_texture("album_art", color_image, egui::TextureOptions::LINEAR))
+}
+
+fn format_ms(ms: i64) -> String {
+    format_secs((ms.max(0)) / 1000)
+}
+
+fn format_secs(secs: i64) -> String {
+    let s = secs.max(0);
+    let m = s / 60;
+    let rem = s % 60;
+    format!("{m}:{rem:02}")
+}
+
+fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
