@@ -31,6 +31,7 @@ pub struct ResonanceApp {
 
     mini_mode: bool,
     settings_open: bool,
+    settings_theme_applied: bool,
     last_applied_mini: Option<bool>,
     window_visible: bool,
     allow_close: bool,
@@ -39,6 +40,10 @@ pub struct ResonanceApp {
     art_key: Option<(String, String, String)>,
     art_tex: Option<egui::TextureHandle>,
     art_aspect: f32,
+
+    // Cached log lines so Settings doesn't clone 200 strings every frame
+    cached_log_version: u64,
+    cached_log_lines: Vec<String>,
 
     // Login form state
     login_base_url: String,
@@ -84,12 +89,15 @@ impl ResonanceApp {
             tray,
             mini_mode,
             settings_open: false,
+            settings_theme_applied: false,
             last_applied_mini: None,
             window_visible: true,
             allow_close: false,
             art_key: None,
             art_tex: None,
             art_aspect: 1.0,
+            cached_log_version: u64::MAX,
+            cached_log_lines: Vec::new(),
             login_base_url,
             login_username: String::new(),
             login_password: String::new(),
@@ -150,6 +158,7 @@ impl ResonanceApp {
     fn open_settings(&mut self) {
         if !self.settings_open {
             self.settings_open = true;
+            self.settings_theme_applied = false;
             self.discord_app_id_input = self.snap.config.effective_discord_app_id().to_string();
             self.base_url_input = self.snap.config.effective_base_url().to_string();
             self.advanced_error = None;
@@ -164,6 +173,7 @@ impl ResonanceApp {
     fn close_settings(&mut self) {
         if self.settings_open {
             self.settings_open = false;
+            self.settings_theme_applied = false;
             self.engine.send(EngineCommand::SetDiagnosticsActive(false));
         }
     }
@@ -253,7 +263,8 @@ impl ResonanceApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Slim top bar (native OS/Wayland title bar above handles drag-to-move).
+        // Slim top bar: left title + empty middle area are draggable;
+        // right-side action buttons stay completely unobstructed.
         ui.horizontal(|ui| {
             let dot_color = if self.snap.logged_in {
                 ACCENT_GREEN
@@ -270,17 +281,42 @@ impl ResonanceApp {
                     "Not signed in"
                 },
             );
-            ui.label(
-                egui::RichText::new("Resonance")
-                    .size(16.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
+            let title_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new("Resonance")
+                        .size(16.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .sense(egui::Sense::drag()),
             );
-            ui.label(
-                egui::RichText::new(format!("v{}", current_version()))
-                    .size(11.5)
-                    .color(TEXT_MUTED),
+            let ver_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("v{}", current_version()))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                )
+                .sense(egui::Sense::drag()),
             );
+            if title_resp.drag_started() || ver_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            // Reserve dedicated right-side slot for action buttons + optional queue badge.
+            let has_update = matches!(
+                self.snap.update_state,
+                UpdateState::Available(_) | UpdateState::Ready { .. }
+            );
+            let buttons_w = if has_update { 108.0 } else { 72.0 }
+                + if self.snap.queued_count > 0 { 68.0 } else { 0.0 };
+            let gap_w = (ui.available_width() - buttons_w).max(0.0);
+            if gap_w > 4.0 {
+                let (_, gap_resp) =
+                    ui.allocate_exact_size(egui::vec2(gap_w, 30.0), egui::Sense::drag());
+                if gap_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons_ui::icon_button(
@@ -305,17 +341,15 @@ impl ResonanceApp {
                 {
                     self.set_mini_mode(ctx, true);
                 }
-                if matches!(
-                    self.snap.update_state,
-                    UpdateState::Available(_) | UpdateState::Ready { .. }
-                ) && icons_ui::icon_button(
-                    ui,
-                    "btn_update_dot",
-                    30.0,
-                    "Update available — open Settings",
-                    |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
-                )
-                .clicked()
+                if has_update
+                    && icons_ui::icon_button(
+                        ui,
+                        "btn_update_dot",
+                        30.0,
+                        "Update available — open Settings",
+                        |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
+                    )
+                    .clicked()
                 {
                     self.open_settings();
                 }
@@ -802,7 +836,10 @@ impl ResonanceApp {
             .with_resizable(true);
 
         root_ctx.show_viewport_immediate(vp_id, builder, |settings_ctx, _class| {
-            theme::apply_dark_theme(settings_ctx);
+            if !self.settings_theme_applied {
+                theme::apply_dark_theme(settings_ctx);
+                self.settings_theme_applied = true;
+            }
             if settings_ctx.input(|i| i.viewport().close_requested()) {
                 self.close_settings();
                 return;
@@ -1048,6 +1085,14 @@ impl ResonanceApp {
                     .size(12.0)
                     .color(ACCENT_AMBER),
                 );
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Browsers that omit tab URLs (e.g. Helium/Chromium) allow tracks with album metadata (YouTube Music) and block plain videos.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
             }
 
             let domains = self.snap.config.allowed_domains.clone();
@@ -1287,13 +1332,19 @@ impl ResonanceApp {
     }
 
     fn render_settings_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let log_ver = self.logs.version();
+        if log_ver != self.cached_log_version {
+            self.cached_log_lines = self.logs.snapshot();
+            self.cached_log_version = log_ver;
+        }
         theme::card_frame().show(ui, |ui| {
-            let lines = self.logs.snapshot();
             ui.horizontal(|ui| {
                 section_heading(ui, "Diagnostics");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Clear").clicked() {
                         self.logs.clear();
+                        self.cached_log_lines.clear();
+                        self.cached_log_version = self.logs.version();
                         self.logs_copied_feedback = false;
                     }
                     let copy_label = if self.logs_copied_feedback {
@@ -1302,7 +1353,7 @@ impl ResonanceApp {
                         "Copy logs"
                     };
                     if ui.button(copy_label).clicked() {
-                        ctx.copy_text(lines.join("\n"));
+                        ctx.copy_text(self.cached_log_lines.join("\n"));
                         self.logs_copied_feedback = true;
                     }
                 });
@@ -1352,7 +1403,7 @@ impl ResonanceApp {
                         .max_height(165.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            if lines.is_empty() {
+                            if self.cached_log_lines.is_empty() {
                                 ui.label(
                                     egui::RichText::new("No log entries yet.")
                                         .size(11.5)
@@ -1360,7 +1411,7 @@ impl ResonanceApp {
                                         .color(TEXT_MUTED),
                                 );
                             } else {
-                                for line in &lines {
+                                for line in &self.cached_log_lines {
                                     ui.label(
                                         egui::RichText::new(line)
                                             .size(11.5)
@@ -1411,8 +1462,9 @@ impl eframe::App for ResonanceApp {
                 self.render_mini(ui, ctx);
             } else {
                 self.render_dashboard(ui, ctx);
-                // Allow mouse edge/corner resizing on the main window in all directions.
-                if let Some(dir) = detect_resize_direction(ctx, ui.max_rect(), 6.0) {
+                // Measure resize zones against the true window border (`screen_rect`),
+                // not the inner padded panel rect.
+                if let Some(dir) = detect_resize_direction(ctx, ctx.screen_rect(), 6.0) {
                     ctx.set_cursor_icon(resize_cursor(dir));
                     if ctx.input(|i| i.pointer.primary_pressed()) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));

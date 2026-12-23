@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::Local;
@@ -12,6 +13,7 @@ pub struct LogBuffer {
 }
 
 static GLOBAL_LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LOG_VERSION: AtomicU64 = AtomicU64::new(0);
 
 fn storage() -> &'static Mutex<VecDeque<String>> {
     GLOBAL_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)))
@@ -20,6 +22,10 @@ fn storage() -> &'static Mutex<VecDeque<String>> {
 impl LogBuffer {
     pub fn global() -> Self {
         Self { lines: storage() }
+    }
+
+    pub fn version(&self) -> u64 {
+        LOG_VERSION.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Vec<String> {
@@ -32,6 +38,7 @@ impl LogBuffer {
     pub fn clear(&self) {
         if let Ok(mut buf) = self.lines.lock() {
             buf.clear();
+            LOG_VERSION.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -67,6 +74,7 @@ impl Log for RingLogger {
                 buf.pop_front();
             }
             buf.push_back(line.clone());
+            LOG_VERSION.fetch_add(1, Ordering::Relaxed);
         }
         eprintln!("{line}");
     }

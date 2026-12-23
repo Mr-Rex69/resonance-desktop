@@ -151,6 +151,28 @@ pub fn domain_allowed(raw_url: &str, allowed_domains: &[String]) -> bool {
     })
 }
 
+/// Checks whether a browser player's snapshot should be allowed to scrobble.
+/// - If the browser exposes `url` (e.g. Firefox, Safari, macOS AppleScript), enforce
+///   strict `allowed_domains` matching.
+/// - If the browser omits `url` (Chromium/Helium limitation over MPRIS):
+///   - Allow if `allowed_domains` contains `"*"`.
+///   - Block if `allowed_domains` is empty.
+///   - Otherwise allow only when `album` metadata is non-empty (web music apps like
+///     YouTube Music, Spotify Web, Tidal Web, and Apple Music Web populate `album`,
+///     while regular video sites like `youtube.com` leave it empty).
+pub fn browser_snapshot_allowed(snap: &PlayerSnapshot, allowed_domains: &[String]) -> bool {
+    if allowed_domains.is_empty() {
+        return false;
+    }
+    if allowed_domains.iter().any(|d| d == "*") {
+        return true;
+    }
+    if !snap.url.is_empty() {
+        return domain_allowed(&snap.url, allowed_domains);
+    }
+    !snap.album.trim().is_empty()
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -304,5 +326,39 @@ mod tests {
             &["*".to_string()]
         ));
         assert!(!domain_allowed("", &domains));
+    }
+
+    #[test]
+    fn browser_fallback_allows_music_with_album_when_url_missing() {
+        let domains = vec!["music.youtube.com".to_string()];
+        let yt_video = PlayerSnapshot {
+            player: "chromium.instance2081".into(),
+            identity: "Helium".into(),
+            status: "Playing".into(),
+            title: "Ultimate Beginners Linux Ricing Guide".into(),
+            artist: "Xigo".into(),
+            album: "".into(),
+            duration_ms: 1_000_981,
+            position_ms: Some(0),
+            url: "".into(),
+        };
+        let yt_music = PlayerSnapshot {
+            title: "STRANGER THAN HEAVEN".into(),
+            artist: "Snoop Dogg, Tori Kelly, Satoshi Fujihara and Ado".into(),
+            album: "STRANGER THAN HEAVEN".into(),
+            ..yt_video.clone()
+        };
+        // Regular YouTube video (no album, no URL) is blocked.
+        assert!(!browser_snapshot_allowed(&yt_video, &domains));
+        // YouTube Music (non-empty album, no URL from Helium) is allowed.
+        assert!(browser_snapshot_allowed(&yt_music, &domains));
+        // Empty allowed_domains blocks even with album metadata.
+        assert!(!browser_snapshot_allowed(&yt_music, &[]));
+        // When URL IS exposed, strict domain matching always wins even with album.
+        let bad_url = PlayerSnapshot {
+            url: "https://youtube.com/watch?v=abc".into(),
+            ..yt_music
+        };
+        assert!(!browser_snapshot_allowed(&bad_url, &domains));
     }
 }

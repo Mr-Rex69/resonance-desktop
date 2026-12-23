@@ -10,8 +10,8 @@ use zbus::zvariant::{OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use super::{
-    MediaEvent, MediaSource, PlayerSnapshot, domain_allowed, is_browser_player, is_player_allowed,
-    player_source_id,
+    MediaEvent, MediaSource, PlayerSnapshot, browser_snapshot_allowed, is_browser_player,
+    is_player_allowed, player_source_id,
 };
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -97,7 +97,8 @@ impl LinuxWatcher {
         let conn = &self.conn;
         let snapshots = join_all(eligible.into_iter().map(|(player, identity)| async move {
             let snap = player_snapshot(conn, &player, &identity).await?;
-            if is_browser_player(&player, &identity) && !domain_allowed(&snap.url, allowed_domains)
+            if is_browser_player(&player, &identity)
+                && !browser_snapshot_allowed(&snap, allowed_domains)
             {
                 return None;
             }
