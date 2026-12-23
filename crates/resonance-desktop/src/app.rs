@@ -236,91 +236,81 @@ impl ResonanceApp {
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Slim top bar (also draggable anywhere on empty space to move the window).
-        let header_resp = ui
-            .horizontal(|ui| {
-                let dot_color = if self.snap.logged_in {
-                    ACCENT_GREEN
+        // Slim top bar (native OS/Wayland title bar above handles drag-to-move).
+        ui.horizontal(|ui| {
+            let dot_color = if self.snap.logged_in {
+                ACCENT_GREEN
+            } else {
+                ACCENT_AMBER
+            };
+            theme::status_dot(
+                ui,
+                dot_color,
+                5.0,
+                if self.snap.logged_in {
+                    "Signed in to Resonance"
                 } else {
-                    ACCENT_AMBER
-                };
-                theme::status_dot(
-                    ui,
-                    dot_color,
-                    5.0,
-                    if self.snap.logged_in {
-                        "Signed in to Resonance"
-                    } else {
-                        "Not signed in"
-                    },
-                );
-                ui.label(
-                    egui::RichText::new("Resonance")
-                        .size(16.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    egui::RichText::new(format!("v{}", current_version()))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
+                    "Not signed in"
+                },
+            );
+            ui.label(
+                egui::RichText::new("Resonance")
+                    .size(16.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(format!("v{}", current_version()))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons_ui::icon_button(
-                        ui,
-                        "btn_settings",
-                        30.0,
-                        "Open Settings window",
-                        icons_ui::draw_gear,
-                    )
-                    .clicked()
-                    {
-                        self.open_settings();
-                    }
-                    if icons_ui::icon_button(
-                        ui,
-                        "btn_mini",
-                        30.0,
-                        "Album art mini-player",
-                        icons_ui::draw_mini_icon,
-                    )
-                    .clicked()
-                    {
-                        self.set_mini_mode(ctx, true);
-                    }
-                    if matches!(
-                        self.snap.update_state,
-                        UpdateState::Available(_) | UpdateState::Ready { .. }
-                    ) && icons_ui::icon_button(
-                        ui,
-                        "btn_update_dot",
-                        30.0,
-                        "Update available — open Settings",
-                        |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
-                    )
-                    .clicked()
-                    {
-                        self.open_settings();
-                    }
-                    if self.snap.queued_count > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("{} queued", self.snap.queued_count))
-                                .size(12.0)
-                                .color(ACCENT_AMBER),
-                        );
-                    }
-                });
-            })
-            .response;
-        let drag_header = ui.interact(
-            header_resp.rect,
-            egui::Id::new("dashboard_header_drag"),
-            egui::Sense::drag(),
-        );
-        if drag_header.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons_ui::icon_button(
+                    ui,
+                    "btn_settings",
+                    30.0,
+                    "Open Settings window",
+                    icons_ui::draw_gear,
+                )
+                .clicked()
+                {
+                    self.open_settings();
+                }
+                if icons_ui::icon_button(
+                    ui,
+                    "btn_mini",
+                    30.0,
+                    "Album art mini-player",
+                    icons_ui::draw_mini_icon,
+                )
+                .clicked()
+                {
+                    self.set_mini_mode(ctx, true);
+                }
+                if matches!(
+                    self.snap.update_state,
+                    UpdateState::Available(_) | UpdateState::Ready { .. }
+                ) && icons_ui::icon_button(
+                    ui,
+                    "btn_update_dot",
+                    30.0,
+                    "Update available — open Settings",
+                    |p, r, _| icons_ui::draw_update_arrow(p, r, ACCENT_GREEN),
+                )
+                .clicked()
+                {
+                    self.open_settings();
+                }
+                if self.snap.queued_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} queued", self.snap.queued_count))
+                            .size(12.0)
+                            .color(ACCENT_AMBER),
+                    );
+                }
+            });
+        });
 
         ui.add_space(6.0);
 
@@ -656,19 +646,15 @@ impl ResonanceApp {
             0.0,
         );
 
-        // Entire album art surface is draggable.
-        let drag_resp = ui.interact(full_rect, egui::Id::new("mini_art_drag"), egui::Sense::drag());
-        if drag_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-
         // Show subtle expand/close buttons only when hovered over the mini window.
         let hovered = ui.rect_contains_pointer(full_rect);
+        let controls_rect = egui::Rect::from_min_max(
+            egui::pos2(full_rect.right() - 72.0, full_rect.top() + 8.0),
+            egui::pos2(full_rect.right() - 8.0, full_rect.top() + 36.0),
+        );
+        let over_controls = hovered && ui.rect_contains_pointer(controls_rect);
+
         if hovered {
-            let controls_rect = egui::Rect::from_min_max(
-                egui::pos2(full_rect.right() - 72.0, full_rect.top() + 8.0),
-                egui::pos2(full_rect.right() - 8.0, full_rect.top() + 36.0),
-            );
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons_ui::overlay_icon_button(
@@ -679,7 +665,7 @@ impl ResonanceApp {
                     )
                     .clicked()
                     {
-                        if self.snap.config.minimize_to_tray {
+                        if self.snap.config.minimize_to_tray && can_hide_to_tray() {
                             self.window_visible = false;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         } else {
@@ -698,6 +684,18 @@ impl ResonanceApp {
                     }
                 });
             });
+        }
+
+        // Only start dragging when dragging the artwork itself (not the hover buttons).
+        if !over_controls {
+            let drag_resp = ui.interact(
+                full_rect,
+                egui::Id::new("mini_art_drag"),
+                egui::Sense::drag(),
+            );
+            if drag_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
         }
     }
 
@@ -1182,14 +1180,25 @@ impl ResonanceApp {
                 ui.label(egui::RichText::new(err).size(12.0).color(ACCENT_RED));
             }
 
-            let mut tray_close = self.snap.config.minimize_to_tray;
+            let can_hide = can_hide_to_tray();
+            let mut tray_close = can_hide && self.snap.config.minimize_to_tray;
             if ui
-                .checkbox(&mut tray_close, "Minimize to system tray on close")
+                .add_enabled(
+                    can_hide,
+                    egui::Checkbox::new(&mut tray_close, "Minimize to system tray on close"),
+                )
                 .changed()
             {
                 let mut cfg = self.snap.config.clone();
                 cfg.minimize_to_tray = tray_close;
                 self.push_config(cfg);
+            }
+            if !can_hide {
+                ui.label(
+                    egui::RichText::new("On Wayland, closing the window exits cleanly.")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
             }
 
             ui.add_space(6.0);
@@ -1363,9 +1372,9 @@ impl eframe::App for ResonanceApp {
 
         self.poll_tray(ctx);
 
-        // Handle main window close -> hide to tray unless explicit Quit.
+        // Handle main window close -> hide to tray only where supported; always exit cleanly on Wayland.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.snap.config.minimize_to_tray {
+            if self.snap.config.minimize_to_tray && can_hide_to_tray() {
                 self.window_visible = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1412,6 +1421,10 @@ impl eframe::App for ResonanceApp {
             self.shutdown_engine_blocking();
         }
     }
+}
+
+fn can_hide_to_tray() -> bool {
+    !(cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
 }
 
 fn section_heading(ui: &mut egui::Ui, title: &str) {
