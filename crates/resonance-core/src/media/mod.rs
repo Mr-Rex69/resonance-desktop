@@ -10,6 +10,21 @@ const BROWSER_MARKERS: &[&str] = &[
     "edge",
     "safari",
     "arc",
+    "helium",
+    "zen",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "thorium",
+    "mullvad",
+    "yandex",
+    "mercury",
+    "ladybird",
+    "epiphany",
+    "falkon",
+    "qutebrowser",
+    "gnome web",
+    "midori",
     "browser",
 ];
 
@@ -260,8 +275,12 @@ mod tests {
             "@bitchord/desktop"
         ));
         assert!(is_browser_player("chromium.instance123", "Chromium"));
+        assert!(is_browser_player("chromium.instance2081", "Helium"));
+        assert!(is_browser_player("playerctld", "helium"));
         assert!(is_browser_player("firefox.instance99", ""));
         assert!(is_browser_player("Safari", "Safari"));
+        assert!(is_browser_player("zen.instance1", "Zen Browser"));
+        assert!(is_browser_player("librewolf.instance2", "LibreWolf"));
     }
 
     #[test]

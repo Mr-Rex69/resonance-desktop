@@ -37,7 +37,7 @@ fn main() -> eframe::Result<()> {
     let (initial_size, min_size) = if initial_cfg.mini_mode {
         (MINI_SIZE, [100.0, 100.0])
     } else {
-        (DASHBOARD_SIZE, [320.0, 210.0])
+        (DASHBOARD_SIZE, [320.0, 248.0])
     };
 
     let mut viewport = egui::ViewportBuilder::default()

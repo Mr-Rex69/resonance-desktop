@@ -16,7 +16,7 @@ use crate::theme::{
 };
 use crate::tray::{TrayAction, TrayHandle, TrayState};
 
-pub const DASHBOARD_SIZE: [f32; 2] = [408.0, 224.0];
+pub const DASHBOARD_SIZE: [f32; 2] = [408.0, 256.0];
 pub const MINI_SIZE: [f32; 2] = [200.0, 200.0];
 pub const SETTINGS_SIZE: [f32; 2] = [640.0, 740.0];
 
@@ -134,7 +134,7 @@ impl ResonanceApp {
         } else {
             (
                 egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
-                egui::vec2(320.0, 210.0),
+                egui::vec2(320.0, 248.0),
                 true,
                 egui::WindowLevel::Normal,
             )
