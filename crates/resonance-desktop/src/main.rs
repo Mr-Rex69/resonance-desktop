@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod background;
 mod icon;
 mod icons_ui;
 mod theme;
@@ -22,19 +23,28 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Headless background tray + scrobbler mode (zero GPU/OpenGL memory).
+    if args.iter().any(|a| a == "--background") {
+        background::run_background_daemon();
+        return Ok(());
+    }
+
+    // Stop any running background daemon so the GUI window takes over seamlessly.
+    background::stop_existing_background();
+
     let logs = init_logging();
     let initial_cfg = config::read_config().unwrap_or_default();
-    let initial_size = if initial_cfg.mini_mode {
-        MINI_SIZE
+    let (initial_size, min_size) = if initial_cfg.mini_mode {
+        (MINI_SIZE, [96.0, 96.0])
     } else {
-        DASHBOARD_SIZE
+        (DASHBOARD_SIZE, [320.0, 220.0])
     };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Resonance")
         .with_app_id("resonance-desktop")
         .with_inner_size(initial_size)
-        .with_min_inner_size([120.0, 120.0])
+        .with_min_inner_size(min_size)
         .with_resizable(true)
         .with_decorations(!initial_cfg.mini_mode)
         .with_icon(icon::window_icon());

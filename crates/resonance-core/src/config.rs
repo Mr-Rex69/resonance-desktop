@@ -52,7 +52,7 @@ pub struct Config {
     pub share_now_playing: bool,
     #[serde(default)]
     pub launch_at_login: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub mini_mode: bool,
@@ -71,7 +71,7 @@ impl Default for Config {
             allowed_domains: default_domains(),
             share_now_playing: true,
             launch_at_login: false,
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             mini_mode: false,
             extra: BTreeMap::new(),
         }

@@ -8,6 +8,7 @@ use resonance_core::{
 };
 use tokio::sync::{oneshot, watch};
 
+use crate::background;
 use crate::icons_ui;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_DISCORD, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_ELEVATED, BORDER,
@@ -15,9 +16,9 @@ use crate::theme::{
 };
 use crate::tray::{TrayAction, TrayHandle, TrayState};
 
-pub const DASHBOARD_SIZE: [f32; 2] = [480.0, 324.0];
+pub const DASHBOARD_SIZE: [f32; 2] = [408.0, 276.0];
 pub const MINI_SIZE: [f32; 2] = [200.0, 200.0];
-pub const SETTINGS_SIZE: [f32; 2] = [620.0, 740.0];
+pub const SETTINGS_SIZE: [f32; 2] = [640.0, 740.0];
 
 pub struct ResonanceApp {
     engine: EngineHandle,
@@ -126,7 +127,7 @@ impl ResonanceApp {
         } else {
             (
                 egui::vec2(DASHBOARD_SIZE[0], DASHBOARD_SIZE[1]),
-                egui::vec2(380.0, 260.0),
+                egui::vec2(320.0, 220.0),
                 true,
                 egui::WindowLevel::Normal,
             )
@@ -229,6 +230,15 @@ impl ResonanceApp {
         }
     }
 
+    fn close_to_background(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        self.shutdown_engine_blocking();
+        if let Err(err) = background::spawn_background_process() {
+            log::error!("Failed to launch background tray process: {err}");
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn quit_gracefully(&mut self, ctx: &egui::Context) {
         self.allow_close = true;
         self.shutdown_engine_blocking();
@@ -322,26 +332,26 @@ impl ResonanceApp {
         }
 
         // Hero Now Playing card.
-        theme::card_frame().show(ui, |ui| {
-            ui.set_min_height(166.0);
+        theme::card_frame().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_min_height(136.0);
             if let Some(track) = self.snap.current_track.clone() {
                 self.render_now_playing_hero(ui, &track);
             } else {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(34.0);
+                    ui.add_space(24.0);
                     if let Some(ref err) = self.snap.media_error {
                         ui.label(
                             egui::RichText::new("Media watcher unavailable")
-                                .size(16.0)
+                                .size(15.0)
                                 .strong()
                                 .color(ACCENT_RED),
                         );
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(err).size(12.5).color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(err).size(12.0).color(TEXT_MUTED));
                     } else if self.snap.config.allowed_players.is_empty() {
                         ui.label(
                             egui::RichText::new("No sources selected")
-                                .size(16.0)
+                                .size(15.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
@@ -350,17 +360,17 @@ impl ResonanceApp {
                             egui::RichText::new(
                                 "Pick a music player in Settings to start scrobbling.",
                             )
-                            .size(13.0)
+                            .size(12.5)
                             .color(TEXT_SECONDARY),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         if ui.button("Open Settings").clicked() {
                             self.open_settings();
                         }
                     } else {
                         ui.label(
                             egui::RichText::new("Nothing playing")
-                                .size(16.5)
+                                .size(15.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
@@ -370,16 +380,16 @@ impl ResonanceApp {
                                 "Watching as {}",
                                 self.snap.config.username.as_deref().unwrap_or("-")
                             ))
-                            .size(13.0)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                         );
                     }
-                    ui.add_space(24.0);
+                    ui.add_space(16.0);
                 });
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         // Quick-toggle bottom strip.
         ui.horizontal(|ui| {
@@ -531,15 +541,15 @@ impl ResonanceApp {
                 ui,
                 self.art_tex.as_ref(),
                 self.art_aspect,
-                egui::vec2(86.0, 86.0),
-                10.0,
+                egui::vec2(72.0, 72.0),
+                9.0,
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&track.title)
-                            .size(18.0)
+                            .size(16.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     )
@@ -548,7 +558,7 @@ impl ResonanceApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&track.artist)
-                            .size(14.5)
+                            .size(13.5)
                             .color(TEXT_SECONDARY),
                     )
                     .truncate(),
@@ -557,13 +567,13 @@ impl ResonanceApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&track.album)
-                                .size(12.5)
+                                .size(12.0)
                                 .color(TEXT_MUTED),
                         )
                         .truncate(),
                     );
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let state_color = if track.playing {
                         ACCENT_GREEN
@@ -582,14 +592,14 @@ impl ResonanceApp {
                             if track.playing { "Playing" } else { "Paused" },
                             source_label
                         ))
-                        .size(12.0)
+                        .size(11.5)
                         .color(TEXT_MUTED),
                     );
                 });
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
 
         let pos_ms = track.interpolated_position_ms();
         let dur_ms = track.duration_ms;
@@ -598,9 +608,9 @@ impl ResonanceApp {
         } else {
             0.0
         };
-        draw_thin_progress(ui, progress, 6.0, ACCENT_GREEN);
+        draw_thin_progress(ui, progress, 5.0, ACCENT_GREEN);
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         ui.horizontal(|ui| {
             let time_text = if dur_ms > 0 {
                 format!("{} / {}", format_ms(pos_ms), format_ms(dur_ms))
@@ -665,9 +675,8 @@ impl ResonanceApp {
                     )
                     .clicked()
                     {
-                        if self.snap.config.minimize_to_tray && can_hide_to_tray() {
-                            self.window_visible = false;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        if self.snap.config.minimize_to_tray {
+                            self.close_to_background(ctx);
                         } else {
                             self.quit_gracefully(ctx);
                         }
@@ -686,8 +695,19 @@ impl ResonanceApp {
             });
         }
 
-        // Only start dragging when dragging the artwork itself (not the hover buttons).
-        if !over_controls {
+        // 8-direction edge/corner mouse resize handles on the borderless mini-player.
+        let resize_dir = if !over_controls {
+            detect_resize_direction(ctx, full_rect, 8.0)
+        } else {
+            None
+        };
+        if let Some(dir) = resize_dir {
+            ctx.set_cursor_icon(resize_cursor(dir));
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        } else if !over_controls {
+            // Only start dragging when dragging the artwork itself.
             let drag_resp = ui.interact(
                 full_rect,
                 egui::Id::new("mini_art_drag"),
@@ -1180,25 +1200,14 @@ impl ResonanceApp {
                 ui.label(egui::RichText::new(err).size(12.0).color(ACCENT_RED));
             }
 
-            let can_hide = can_hide_to_tray();
-            let mut tray_close = can_hide && self.snap.config.minimize_to_tray;
+            let mut tray_close = self.snap.config.minimize_to_tray;
             if ui
-                .add_enabled(
-                    can_hide,
-                    egui::Checkbox::new(&mut tray_close, "Minimize to system tray on close"),
-                )
+                .checkbox(&mut tray_close, "Keep running in background (system tray) on close")
                 .changed()
             {
                 let mut cfg = self.snap.config.clone();
                 cfg.minimize_to_tray = tray_close;
                 self.push_config(cfg);
-            }
-            if !can_hide {
-                ui.label(
-                    egui::RichText::new("On Wayland, closing the window exits cleanly.")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
             }
 
             ui.add_space(6.0);
@@ -1372,12 +1381,10 @@ impl eframe::App for ResonanceApp {
 
         self.poll_tray(ctx);
 
-        // Handle main window close -> hide to tray only where supported; always exit cleanly on Wayland.
+        // Handle main window close -> spawn headless background tray daemon and close GUI cleanly.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.snap.config.minimize_to_tray && can_hide_to_tray() {
-                self.window_visible = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if self.snap.config.minimize_to_tray {
+                self.close_to_background(ctx);
             } else {
                 self.allow_close = true;
                 self.shutdown_engine_blocking();
@@ -1389,7 +1396,7 @@ impl eframe::App for ResonanceApp {
         } else {
             egui::Frame::new()
                 .fill(BG_BASE)
-                .inner_margin(egui::Margin::same(16))
+                .inner_margin(egui::Margin::same(12))
         };
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -1397,6 +1404,13 @@ impl eframe::App for ResonanceApp {
                 self.render_mini(ui, ctx);
             } else {
                 self.render_dashboard(ui, ctx);
+                // Allow mouse edge/corner resizing on the main window in all directions.
+                if let Some(dir) = detect_resize_direction(ctx, ui.max_rect(), 6.0) {
+                    ctx.set_cursor_icon(resize_cursor(dir));
+                    if ctx.input(|i| i.pointer.primary_pressed()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                    }
+                }
             }
         });
 
@@ -1423,8 +1437,46 @@ impl eframe::App for ResonanceApp {
     }
 }
 
-fn can_hide_to_tray() -> bool {
-    !(cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
+fn detect_resize_direction(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    edge: f32,
+) -> Option<egui::ResizeDirection> {
+    let pos = ctx.input(|i| i.pointer.hover_pos())?;
+    if !rect.contains(pos) {
+        return None;
+    }
+    let left = pos.x <= rect.left() + edge;
+    let right = pos.x >= rect.right() - edge;
+    let top = pos.y <= rect.top() + edge;
+    let bottom = pos.y >= rect.bottom() - edge;
+
+    use egui::ResizeDirection::*;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(NorthWest),
+        (_, true, true, _) => Some(NorthEast),
+        (true, _, _, true) => Some(SouthWest),
+        (_, true, _, true) => Some(SouthEast),
+        (true, _, _, _) => Some(West),
+        (_, true, _, _) => Some(East),
+        (_, _, true, _) => Some(North),
+        (_, _, _, true) => Some(South),
+        _ => None,
+    }
+}
+
+fn resize_cursor(dir: egui::ResizeDirection) -> egui::CursorIcon {
+    use egui::ResizeDirection::*;
+    match dir {
+        North => egui::CursorIcon::ResizeNorth,
+        South => egui::CursorIcon::ResizeSouth,
+        East => egui::CursorIcon::ResizeEast,
+        West => egui::CursorIcon::ResizeWest,
+        NorthEast => egui::CursorIcon::ResizeNorthEast,
+        NorthWest => egui::CursorIcon::ResizeNorthWest,
+        SouthEast => egui::CursorIcon::ResizeSouthEast,
+        SouthWest => egui::CursorIcon::ResizeSouthWest,
+    }
 }
 
 fn section_heading(ui: &mut egui::Ui, title: &str) {
